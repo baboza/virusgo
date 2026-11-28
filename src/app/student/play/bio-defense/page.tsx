@@ -9,6 +9,8 @@ import {
   Zap,
   Heart,
   Play,
+  Pause,
+  Repeat,
   RotateCcw,
   Sparkles,
   Volume2,
@@ -881,6 +883,9 @@ export default function BioDefenseTDPage() {
   const [score, setScore] = useState(0);
   const [waveIdx, setWaveIdx] = useState(0);
   const [waveActive, setWaveActive] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [autoWave, setAutoWave] = useState(false);
+  const [clearedStages, setClearedStages] = useState<Record<string, number>>({});
   const [gameSpeed, setGameSpeed] = useState<1 | 2 | 3>(1);
   const [soundOn, setSoundOn] = useState(true);
   const [selectedBuildType, setSelectedBuildType] = useState<TowerKey>('alcohol');
@@ -888,13 +893,22 @@ export default function BioDefenseTDPage() {
   const [intelMessage, setIntelMessage] = useState(stage.waves[0].hint);
   const [towerSnapshot, setTowerSnapshot] = useState<(ActiveTower | null)[]>([]);
 
-  // Quiz Boost State (Client-side shuffled 15-chapter bank -> 0 Firestore reads!)
-  const [quizBank] = useState<MasterQuestion[]>(() =>
-    shuffleArray(ALL_15_CHAPTER_QUESTIONS).map((q) => ({
-      ...q,
-      choices: shuffleArray(q.choices)
-    }))
-  );
+  // Quiz Boost State (Hydration-safe client-only shuffle -> 0 Firestore reads!)
+  const [quizBank, setQuizBank] = useState<MasterQuestion[]>(ALL_15_CHAPTER_QUESTIONS);
+  useEffect(() => {
+    setQuizBank(
+      shuffleArray(ALL_15_CHAPTER_QUESTIONS).map((q) => ({
+        ...q,
+        choices: shuffleArray(q.choices)
+      }))
+    );
+    try {
+      const saved = localStorage.getItem('virusgo_biodefense_cleared');
+      if (saved) setClearedStages(JSON.parse(saved));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [quizCursor, setQuizCursor] = useState(0);
   const [quizOpen, setQuizOpen] = useState(false);
   const [quizCharges, setQuizCharges] = useState(2);
@@ -935,6 +949,8 @@ export default function BioDefenseTDPage() {
     score,
     waveIdx,
     waveActive,
+    isPaused,
+    autoWave,
     gameSpeed,
     soundOn,
     quizOpen,
@@ -955,6 +971,8 @@ export default function BioDefenseTDPage() {
       score,
       waveIdx,
       waveActive,
+      isPaused,
+      autoWave,
       gameSpeed,
       soundOn,
       quizOpen,
@@ -973,6 +991,8 @@ export default function BioDefenseTDPage() {
     score,
     waveIdx,
     waveActive,
+    isPaused,
+    autoWave,
     gameSpeed,
     soundOn,
     quizOpen,
@@ -1002,11 +1022,21 @@ export default function BioDefenseTDPage() {
     floatingTextsRef.current = [];
     splashesRef.current = [];
 
+    // Synchronously update stateRef to prevent any rAF race on reset
+    stateRef.current.hp = 10;
+    stateRef.current.atp = st.startAtp;
+    stateRef.current.score = 0;
+    stateRef.current.waveIdx = 0;
+    stateRef.current.waveActive = false;
+    stateRef.current.isPaused = false;
+    stateRef.current.endOpen = false;
+
     setHp(10);
     setAtp(st.startAtp);
     setScore(0);
     setWaveIdx(0);
     setWaveActive(false);
+    setIsPaused(false);
     setInspectedPadIdx(null);
     setQuizCharges(2);
     setQuizOpen(false);
@@ -1033,6 +1063,23 @@ export default function BioDefenseTDPage() {
 
       const st = stateRef.current.stage;
       const reachedWave = stateRef.current.waveIdx; // 0-indexed: >= 5 means Wave 5 Mid-Boss defeated!
+      const totalScoreBonus = finalScore + (won ? remainingHp * 35 : 0);
+
+      if (won) {
+        setClearedStages((prev) => {
+          const updated = {
+            ...prev,
+            [st.id]: Math.max(prev[st.id] || 0, totalScoreBonus)
+          };
+          try {
+            localStorage.setItem('virusgo_biodefense_cleared', JSON.stringify(updated));
+          } catch {
+            // ignore storage errors
+          }
+          return updated;
+        });
+      }
+
       const intendedExp = won
         ? st.expReward
         : reachedWave >= 5
@@ -1048,7 +1095,6 @@ export default function BioDefenseTDPage() {
 
       setEndResult({ won, awardedExp: null, saving: true });
       try {
-        const totalScoreBonus = finalScore + (won ? remainingHp * 35 : 0);
         const res = await awardDailyCappedExp(
           myUid,
           'bio-defense',
@@ -1072,7 +1118,10 @@ export default function BioDefenseTDPage() {
     const w = stage.waves[waveIdx];
     spawnQueueRef.current = w.enemies.map((e) => ({ ...e }));
     spawnTimerRef.current = 0;
+    stateRef.current.waveActive = true;
+    stateRef.current.isPaused = false;
     setWaveActive(true);
+    setIsPaused(false);
     setIntelMessage(w.hint);
     setInspectedPadIdx(null);
   };
@@ -1326,7 +1375,7 @@ export default function BioDefenseTDPage() {
         e.y = pA.y + (pB.y - pA.y) * e.segT;
       }
 
-      if (!st.quizOpen && !st.endOpen) {
+      if (!st.quizOpen && !st.endOpen && !st.isPaused) {
         const step = rawDt * st.gameSpeed;
 
         // 1. Spawn Queue
@@ -1416,44 +1465,72 @@ export default function BioDefenseTDPage() {
           }
         }
 
-        if (gainedAtp > 0) setAtp((prev) => prev + gainedAtp);
-        if (gainedScore > 0) setScore((prev) => prev + gainedScore);
+        if (gainedAtp > 0) {
+          stateRef.current.atp += gainedAtp;
+          setAtp((prev) => prev + gainedAtp);
+        }
+        if (gainedScore > 0) {
+          stateRef.current.score += gainedScore;
+          setScore((prev) => prev + gainedScore);
+        }
         if (currentHpLocal !== st.hp) {
+          stateRef.current.hp = currentHpLocal;
           setHp(currentHpLocal);
           if (currentHpLocal <= 0) {
+            stateRef.current.waveActive = false;
+            stateRef.current.endOpen = true;
             setWaveActive(false);
-            finalizeGame(false, st.score + gainedScore, 0);
+            finalizeGame(false, stateRef.current.score, 0);
           }
         }
 
         // 3. Wave Completion Check
         if (
           currentHpLocal > 0 &&
-          st.waveActive &&
+          stateRef.current.waveActive &&
           spawnQueueRef.current.length === 0 &&
           enemiesRef.current.length === 0
         ) {
-          const clearedWaveNum = st.waveIdx + 1;
-          const nextW = st.waveIdx + 1;
-          setWaveActive(false);
+          const clearedWaveNum = stateRef.current.waveIdx + 1;
+          const nextW = stateRef.current.waveIdx + 1;
+          stateRef.current.waveActive = false;
 
           if (nextW >= st.stage.waves.length) {
-            finalizeGame(true, st.score + gainedScore + 200, currentHpLocal);
+            stateRef.current.endOpen = true;
+            setWaveActive(false);
+            finalizeGame(true, stateRef.current.score + 200, currentHpLocal);
           } else {
             if (st.soundOn) {
               if (clearedWaveNum === 5) sfx.levelUp();
               else sfx.correct();
             }
             const waveBonusAtp = clearedWaveNum === 5 ? 50 : 22;
-            const nextIsBoss = st.stage.waves[nextW].isBossWave;
+            const nextWaveObj = st.stage.waves[nextW];
+            const nextIsBoss = nextWaveObj.isBossWave;
+            stateRef.current.waveIdx = nextW;
+            stateRef.current.atp += waveBonusAtp;
             setWaveIdx(nextW);
             setAtp((prev) => prev + waveBonusAtp);
             setQuizCharges((prev) => (nextIsBoss ? 2 : Math.min(2, prev + 1)));
-            setIntelMessage(
-              clearedWaveNum === 5
-                ? `ปราบบอส Wave 5 สำเร็จ! (+${waveBonusAtp} ATP) • ถัดไป: ${st.stage.waves[nextW].hint}`
-                : `ผ่าน Wave ${clearedWaveNum}/10 (+${waveBonusAtp} ATP) • ${st.stage.waves[nextW].hint}`
-            );
+
+            if (stateRef.current.autoWave) {
+              spawnQueueRef.current = nextWaveObj.enemies.map((e) => ({ ...e }));
+              spawnTimerRef.current = 0;
+              stateRef.current.waveActive = true;
+              setWaveActive(true);
+              setIntelMessage(
+                clearedWaveNum === 5
+                  ? `ปราบบอส Wave 5 สำเร็จ! (+${waveBonusAtp} ATP) • Auto-Wave: ${nextWaveObj.hint}`
+                  : `ผ่าน Wave ${clearedWaveNum}/10 (+${waveBonusAtp} ATP) • Auto-Wave: ${nextWaveObj.hint}`
+              );
+            } else {
+              setWaveActive(false);
+              setIntelMessage(
+                clearedWaveNum === 5
+                  ? `ปราบบอส Wave 5 สำเร็จ! (+${waveBonusAtp} ATP) • ถัดไป: ${nextWaveObj.hint}`
+                  : `ผ่าน Wave ${clearedWaveNum}/10 (+${waveBonusAtp} ATP) • ${nextWaveObj.hint}`
+              );
+            }
           }
         }
 
@@ -1907,9 +1984,12 @@ export default function BioDefenseTDPage() {
               <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                 <StageLucideIcon id={st.id} className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                 <div className="min-w-0">
-                  <div className="text-xs font-bold text-white truncate">
-                    <span className="sm:hidden">{st.shortTab}</span>
-                    <span className="hidden sm:inline">{st.name}</span>
+                  <div className="text-xs font-bold text-white truncate flex items-center gap-1">
+                    {clearedStages[st.id] ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    ) : null}
+                    <span className="sm:hidden truncate">{st.shortTab}</span>
+                    <span className="hidden sm:inline truncate">{st.name}</span>
                   </div>
                   <div className="hidden sm:block text-xs text-slate-400 truncate">{st.nameTh}</div>
                 </div>
@@ -1942,7 +2022,36 @@ export default function BioDefenseTDPage() {
                 </div>
               </div>
 
-              <div className="flex sm:hidden items-center gap-1.5">
+              <div className="flex sm:hidden items-center gap-1">
+                <button
+                  onClick={() => {
+                    if (soundOn) sfx.click();
+                    setIsPaused((p) => !p);
+                  }}
+                  disabled={!waveActive || !!endResult}
+                  className={`p-1.5 rounded-lg border cursor-pointer ${
+                    isPaused
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 disabled:opacity-40'
+                  }`}
+                  title={isPaused ? 'เล่นต่อ' : 'หยุดชั่วคราว'}
+                >
+                  {isPaused ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  onClick={() => {
+                    if (soundOn) sfx.click();
+                    setAutoWave((a) => !a);
+                  }}
+                  className={`p-1.5 rounded-lg border cursor-pointer ${
+                    autoWave
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                  title="Auto-Wave อัตโนมัติ"
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                </button>
                 <button
                   onClick={cycleSpeed}
                   className={`px-2 py-1 rounded-lg text-xs font-mono font-bold border flex items-center gap-1 cursor-pointer ${
@@ -2009,6 +2118,39 @@ export default function BioDefenseTDPage() {
               </button>
 
               <button
+                onClick={() => {
+                  if (soundOn) sfx.click();
+                  setIsPaused((p) => !p);
+                }}
+                disabled={!waveActive || !!endResult}
+                className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-bold border items-center gap-1 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  isPaused
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+                title="หยุดชั่วคราว (สามารถสร้าง/อัปเกรดป้อมได้)"
+              >
+                {isPaused ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5" />}
+                <span>{isPaused ? 'ต่อ' : 'พัก'}</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  if (soundOn) sfx.click();
+                  setAutoWave((a) => !a);
+                }}
+                className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-bold border items-center gap-1 transition cursor-pointer ${
+                  autoWave
+                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+                title="ปล่อย Wave ถัดไปอัตโนมัติ"
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>Auto</span>
+              </button>
+
+              <button
                 onClick={cycleSpeed}
                 className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border items-center gap-1 transition cursor-pointer ${
                   gameSpeed > 1
@@ -2068,20 +2210,27 @@ export default function BioDefenseTDPage() {
             })}
           </div>
 
-          {/* Slim Intel Strip */}
+          {/* Slim Intel Strip + Viral Shape Legend */}
           <div
-            className={`px-3 py-1.5 sm:px-4 sm:py-2 border-b flex items-center gap-2 text-xs ${
+            className={`px-3 py-1.5 sm:px-4 sm:py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
               currentWaveObj?.isBossWave
                 ? 'bg-rose-950/40 border-rose-500/30 text-rose-200'
                 : 'bg-slate-900/95 border-slate-800/80 text-slate-200'
             }`}
           >
-            {currentWaveObj?.isBossWave ? (
-              <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-            ) : (
-              <Info className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-            )}
-            <span className="line-clamp-1">{intelMessage}</span>
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              {currentWaveObj?.isBossWave ? (
+                <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              ) : (
+                <Info className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              )}
+              <span className="line-clamp-1">{intelMessage}</span>
+            </div>
+            <div className="hidden md:flex items-center gap-2.5 text-[11px] font-mono shrink-0 text-slate-300">
+              <span className="flex items-center gap-1"><span className="text-sky-300">⬡</span>Naked=Bleach</span>
+              <span className="flex items-center gap-1"><span className="text-yellow-300">✹</span>Env=Alcohol</span>
+              <span className="flex items-center gap-1"><span className="text-fuchsia-300">✹</span>Intra=T-Cell</span>
+            </div>
           </div>
 
           {/* ADAPTIVE CANVAS */}
@@ -2095,6 +2244,14 @@ export default function BioDefenseTDPage() {
               onClick={handleCanvasClick}
               className="w-full h-full block cursor-pointer touch-manipulation"
             />
+
+            {/* Non-blocking Pause Banner (Players can still build/upgrade towers!) */}
+            {isPaused && !quizOpen && !endResult && (
+              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 px-3.5 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/60 backdrop-blur-md text-amber-200 text-xs font-black tracking-wide flex items-center gap-1.5 shadow-lg">
+                <Pause className="w-3.5 h-3.5" />
+                <span>หยุดเวลาชั่วคราว • สร้าง/อัปเกรดป้อมได้</span>
+              </div>
+            )}
 
             {/* Selected Tower Upgrade (Up to Lv.5!) / Sell Floating Pill */}
             <AnimatePresence>
@@ -2280,6 +2437,11 @@ export default function BioDefenseTDPage() {
                         </span>
                       )}
                     </div>
+                    {!endResult.saving && (endResult.awardedExp ?? 0) > 0 && (
+                      <div className="px-3.5 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-xs font-mono text-emerald-300 font-bold">
+                        🧬 +{Math.round((endResult.awardedExp ?? 0) * 0.8)} Empire Biomass
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">

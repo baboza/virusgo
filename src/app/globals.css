@@ -71,5 +71,10 @@
     -ms-overflow-style: none;
     scrollbar-width: none;
   }
+
+  /* Mobile safe area inset for iOS/Android gesture bar */
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
 }
 

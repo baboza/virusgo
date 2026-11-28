@@ -35,7 +35,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { sfx } from '@/utils/sound';
-import { awardDailyCappedExp } from '@/lib/dailyExpCap';
+import { awardDailyCappedExp, DAILY_EXP_CAPS, getTodayDateString } from '@/lib/dailyExpCap';
 import { 
   VCAExamQuestion, 
   VCACategory, 
@@ -92,9 +92,20 @@ export default function VCAPracticePage() {
   const [showSubmitConfirmModal, setShowSubmitConfirmModal] = useState<boolean>(false);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'wrong' | 'flagged'>('all');
 
-  // Score & EXP States
+  // Score & EXP States (Zero-Read Daily Cap from AuthContext)
+  const capLimit = DAILY_EXP_CAPS['vca-practice'] || 250;
+  const todayStr = getTodayDateString();
+  const initialEarnedToday = useMemo(() => {
+    const rec = (appUser as any)?.dailyGameExp;
+    if (rec && rec.date === todayStr) return Number(rec['vca-practice']) || 0;
+    return 0;
+  }, [appUser, todayStr]);
+  const [earnedTodayState, setEarnedTodayState] = useState<number | null>(null);
+  const earnedToday = earnedTodayState !== null ? earnedTodayState : initialEarnedToday;
+  const isCapped = earnedToday >= capLimit;
+
   const [awardedExp, setAwardedExp] = useState<number>(0);
-  const [hasSavedExp, setHasSavedExp] = useState<boolean>(false);
+  const hasSubmittedRef = useRef<boolean>(false);
 
   // Initialize Exam
   const handleStartExam = useCallback(() => {
@@ -109,25 +120,21 @@ export default function VCAPracticePage() {
     setUsedLifelines(new Set());
     setTimeLeft(EXAM_DURATION_SECONDS);
     setTimeSpentSeconds(0);
+    setAwardedExp(0);
     setExamStage('active');
     setIsTimerRunning(true);
-    setHasSavedExp(false);
+    hasSubmittedRef.current = false;
   }, []);
 
-  // Timer countdown hook
+  // Pure Timer Interval (counts elapsed time even in Untimed mode, never calls async inside setState!)
   useEffect(() => {
-    if (examStage !== 'active' || isUntimed || !isTimerRunning) return;
+    if (examStage !== 'active' || !isTimerRunning) return;
 
     const timer = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          handleSubmitExam();
-          return 0;
-        }
-        return prev - 1;
-      });
-      setTimeSpentSeconds(prev => prev + 1);
+      setTimeSpentSeconds((prev) => prev + 1);
+      if (!isUntimed) {
+        setTimeLeft((prev) => (prev > 0 ? prev - 1 : 0));
+      }
     }, 1000);
 
     return () => clearInterval(timer);
@@ -205,8 +212,11 @@ export default function VCAPracticePage() {
     setLifelinesRemaining(prev => Math.max(0, prev - 1));
   };
 
-  // Submit Exam
+  // Submit Exam (Synchronously guarded against double-clicks & timer races!)
   const handleSubmitExam = useCallback(async () => {
+    if (hasSubmittedRef.current) return;
+    hasSubmittedRef.current = true;
+
     sfx.correct();
     setIsTimerRunning(false);
     setShowSubmitConfirmModal(false);
@@ -220,8 +230,8 @@ export default function VCAPracticePage() {
       }
     });
 
-    // Award daily capped EXP (10 EXP per correct answer, max 250)
-    if (appUser?.uid && !hasSavedExp) {
+    // Award daily capped EXP (10 EXP per correct answer, max 250) + 80% Empire Biomass in same write
+    if (appUser?.uid && correctCount > 0) {
       try {
         const intended = correctCount * 10;
         const res = await awardDailyCappedExp(
@@ -232,12 +242,59 @@ export default function VCAPracticePage() {
           intended
         );
         setAwardedExp(res.awardedExp);
-        setHasSavedExp(true);
+        setEarnedTodayState((prev) => (prev !== null ? prev : initialEarnedToday) + res.awardedExp);
       } catch (err) {
         console.error("Failed to award VCA practice EXP:", err);
       }
     }
-  }, [appUser?.uid, hasSavedExp, questions, userAnswers]);
+  }, [appUser?.uid, questions, userAnswers, initialEarnedToday]);
+
+  // Clean Auto-Submit when countdown hits 0 (always uses latest userAnswers!)
+  useEffect(() => {
+    if (examStage === 'active' && !isUntimed && timeLeft === 0 && !hasSubmittedRef.current) {
+      handleSubmitExam();
+    }
+  }, [examStage, isUntimed, timeLeft, handleSubmitExam]);
+
+  // CBT Keyboard Shortcuts (1-4 / A-D select, Left/Right nav, F flag, Esc close modals)
+  useEffect(() => {
+    if (examStage !== 'active') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'Escape') {
+        setShow3DHintModal(false);
+        setShowSubmitConfirmModal(false);
+        return;
+      }
+      if (show3DHintModal || showSubmitConfirmModal) return;
+
+      if (e.key === 'ArrowLeft') {
+        setCurrentIndex((prev) => Math.max(0, prev - 1));
+      } else if (e.key === 'ArrowRight') {
+        setCurrentIndex((prev) => Math.min(questions.length - 1, prev + 1));
+      } else if (e.key.toLowerCase() === 'f') {
+        setFlaggedQuestions((prev) => {
+          const next = new Set(prev);
+          if (next.has(currentIndex)) next.delete(currentIndex);
+          else next.add(currentIndex);
+          return next;
+        });
+      } else {
+        const keyMap: Record<string, number> = { '1': 0, '2': 1, '3': 2, '4': 3, a: 0, b: 1, c: 2, d: 3 };
+        const idx = keyMap[e.key.toLowerCase()];
+        if (idx !== undefined && currentQ?.choices?.[idx]) {
+          const ch = currentQ.choices[idx];
+          const elim = eliminatedChoices[currentIndex];
+          if (!elim || !elim.has(ch)) {
+            sfx.click();
+            setUserAnswers((prev) => ({ ...prev, [currentIndex]: ch }));
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [examStage, show3DHintModal, showSubmitConfirmModal, currentIndex, questions.length, currentQ, eliminatedChoices]);
 
   // Format MM:SS
   const formatTime = (secs: number) => {
@@ -381,9 +438,17 @@ export default function VCAPracticePage() {
               <ArrowLeft className="w-4 h-4" />
               <span>กลับสู่ Play Menu</span>
             </Link>
-            <div className="flex items-center gap-2 text-xs font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>สิทธิ์เข้าใช้งาน: {currentUserEmail}</span>
+            <div className="flex items-center gap-2 flex-wrap justify-end">
+              <div className="px-3 py-1 rounded-full bg-slate-900/90 border border-slate-800 text-xs font-mono flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                <span className={isCapped ? 'text-emerald-400 font-bold' : 'text-white font-bold'}>
+                  {earnedToday}/{capLimit} EXP
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>สิทธิ์เข้าใช้งาน: {currentUserEmail}</span>
+              </div>
             </div>
           </div>
 
@@ -563,7 +628,7 @@ export default function VCAPracticePage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-5 sm:grid-cols-10 md:grid-cols-25 gap-1.5">
+            <div className="grid grid-cols-5 sm:grid-cols-10 lg:grid-cols-[repeat(25,minmax(0,1fr))] gap-1.5">
               {questions.map((_, idx) => {
                 const isCurrent = idx === currentIndex;
                 const isAnswered = userAnswers[idx] !== undefined;
@@ -995,10 +1060,18 @@ export default function VCAPracticePage() {
                     : 'แนะนำให้ทบทวนข้อที่ตอบผิดและเจาะลึกหมวดวิชาที่มีคะแนนต่ำกว่าเกณฑ์เพื่อเสริมความมั่นใจในการสอบจริง'}
                 </p>
 
-                <div className="flex items-center gap-4 text-xs font-mono text-slate-400 pt-1">
+                <div className="flex flex-wrap items-center justify-center md:justify-start gap-3 text-xs font-mono text-slate-400 pt-1">
                   <span>⏱ เวลาที่ใช้: {formatTime(timeSpentSeconds)}</span>
                   <span>•</span>
-                  <span>🎁 EXP ที่ได้รับ: +{awardedExp} EXP</span>
+                  <span className="text-amber-300 font-bold">🎁 +{awardedExp} EXP</span>
+                  {awardedExp > 0 && (
+                    <>
+                      <span>•</span>
+                      <span className="text-emerald-300 font-bold">
+                        🧬 +{Math.round(awardedExp * 0.8)} Empire Biomass
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 

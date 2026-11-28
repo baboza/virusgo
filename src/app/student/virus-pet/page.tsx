@@ -15,7 +15,7 @@ import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import { useAuth } from '@/contexts/AuthContext';
 import { getViruses, getVirus } from '@/lib/firebase/virusService';
-import { doc, getDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, increment } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 import { SVGVirus, familyToVirusType } from '@/components/ui/SVGVirus';
 import { sfx } from '@/utils/sound';
@@ -23,7 +23,16 @@ import { VirusPetData, Virus } from '@/types';
 import { getEffectivePetStats, MAX_PET_STAT_POINTS, MAX_PER_STAT } from '@/lib/petBalance';
 import { 
   BIO_ARTIFACTS, 
+  BIOREACTOR_LEVELS,
+  FACTION_COUNTER_MAP,
+  FACTION_UNIT_ROSTER,
+  HERO_BIO_SPELLS,
   VIRUS_UNIT_TEMPLATES, 
+  UNIT_ROLE_META,
+  VIRUS_FACTIONS,
+  calculateArmyPower,
+  computePendingCitadelHarvest,
+  getCurrentHoMMWeekEvent,
   getDefaultHeroArmy, 
   ensureViableArmy,
   EquipmentItem 
@@ -321,6 +330,91 @@ export default function VirusPet() {
     }, 1500);
   };
 
+  // Phase 2: 1-Click Care All (Restores Hunger/Happiness/Energy to 100 in 1 Write +20 Biomass/hr)
+  const handleCareAll = async () => {
+    if (!pet || !appUser) return;
+    sfx.correct();
+    setActionAnim('feed');
+
+    const now = Date.now();
+    let bonusBiomass = 0;
+    if (typeof window !== 'undefined') {
+      const lastBonusMs = Number(localStorage.getItem('virusgo_pet_care_biomass_ts') || 0);
+      if (now - lastBonusMs >= 60 * 60 * 1000) {
+        bonusBiomass = 20;
+        localStorage.setItem('virusgo_pet_care_biomass_ts', String(now));
+      }
+    }
+
+    const currentBiomass = Math.max(0, Number(heroArmy.biomass ?? 250));
+    const nextHero = {
+      ...heroArmy,
+      biomass: currentBiomass + bonusBiomass,
+    };
+
+    const newPet: VirusPetData = {
+      ...pet,
+      hunger: 100,
+      happiness: 100,
+      energy: 100,
+      careCount: (pet.careCount || 0) + 1,
+      lastUpdate: new Date().toISOString(),
+      hero: nextHero,
+    };
+
+    if (newPet.stage === 1 && newPet.careCount >= 5) {
+      newPet.stage = 2;
+      sfx.levelUp();
+    } else if (newPet.stage === 2 && newPet.careCount >= 15) {
+      newPet.stage = 3;
+      sfx.levelUp();
+    }
+
+    setPet(newPet);
+    try {
+      await updateDoc(doc(db, 'users', appUser.uid), { pet: newPet });
+      if (bonusBiomass > 0) {
+        alert('✨ ดูแลครบวงจรสำเร็จ! สัตว์เลี้ยงอยู่ในสภาวะ Peak Bio-Condition (+20 Biomass เข้าปราสาท!)');
+      }
+    } catch (e) {
+      console.error('Failed to care all:', e);
+    }
+
+    setTimeout(() => setActionAnim(null), 1500);
+  };
+
+  // Phase 3: Respec RPG Stats for 50 Biomass (0 EXP Burn!)
+  const handleResetStats = async () => {
+    if (!pet || !appUser) return;
+    const currentBiomass = Math.max(0, Number(heroArmy.biomass ?? 250));
+    if (currentBiomass < 50) {
+      alert(`⚠️ Biomass ไม่เพียงพอ! การรีเซ็ตแต้มสเตตัสต้องการ 50 Biomass (คุณมี ${currentBiomass} Bio)`);
+      return;
+    }
+    if (!confirm('🔄 ยืนยันรีเซ็ตแต้ม STR/VIT/AGI/DEX ทั้งหมดกลับเป็น 1 เพื่อจัดสรรใหม่? (ใช้ 50 Biomass • ไม่หัก EXP)')) {
+      return;
+    }
+
+    sfx.click();
+    const resetStats = { str: 1, vit: 1, agi: 1, dex: 1, spentPoints: 0 };
+    const newEff = getEffectivePetStats(resetStats, appUser.exp || 0);
+    const updatedHero = { ...heroArmy, biomass: currentBiomass - 50 };
+    const updatedPet: VirusPetData = {
+      ...pet,
+      stats: resetStats,
+      maxHp: newEff.maxHp,
+      currentHp: Math.min(newEff.maxHp, pet.currentHp || newEff.maxHp),
+      hero: updatedHero,
+    };
+    setPet(updatedPet);
+    try {
+      await updateDoc(doc(db, 'users', appUser.uid), { pet: updatedPet });
+      sfx.correct();
+    } catch (e) {
+      console.error('Failed to reset stats:', e);
+    }
+  };
+
   // Upgrade Hero RPG Stat
   const handleUpgradeStat = async (stat: 'str' | 'vit' | 'agi' | 'dex') => {
     if (!pet || !pet.stats || !appUser) return;
@@ -401,26 +495,34 @@ export default function VirusPet() {
     }
   };
 
-  // Army Recruitment with EXP
+  // Phase 1: Army Recruitment with Biomass (0 EXP Burn! Synced with Empire Citadel)
   const handleReplicateTroops = async (templateKey: string) => {
     if (!pet || !appUser) return;
     const template = VIRUS_UNIT_TEMPLATES[templateKey];
     if (!template) return;
 
-    const userExp = Number(appUser.exp || 0);
-    if (userExp < template.replicateCostExp) {
-      alert(`⚠️ EXP ไม่เพียงพอ! การเพาะเลี้ยงขยายพันธุ์ "${template.virusName}" ต้องการ ${template.replicateCostExp} EXP (คุณมี ${userExp} EXP)`);
+    const currentBiomass = Math.max(0, Number(heroArmy.biomass ?? 250));
+    const bioLevel = Math.min(4, Math.max(1, heroArmy.bioreactorLevel || 1));
+    if (bioLevel < template.requiredBioreactorLevel) {
+      alert(`🔒 ต้องอัปเกรด Bioreactor เป็น Lv.${template.requiredBioreactorLevel} ก่อนจึงจะเกณฑ์ "${template.virusName}" ได้`);
+      return;
+    }
+
+    const qty = template.tier === 1 ? 10 : template.tier === 2 ? 5 : 1;
+    const biomassCost = qty * template.biomassCostPerUnit;
+    if (currentBiomass < biomassCost) {
+      alert(`⚠️ Biomass ไม่เพียงพอ! การเกณฑ์ "${template.virusName}" +${qty} ตัว ต้องการ ${biomassCost} Biomass (คุณมี ${currentBiomass} Bio)`);
       return;
     }
 
     sfx.click();
-    const currentStacks = [...(pet.hero?.stacks || heroArmy.stacks || [])];
-    const stackIdx = currentStacks.findIndex(s => s.family === template.family || s.virusId === template.virusId);
+    const currentStacks = [...(heroArmy.stacks || [])];
+    const stackIdx = currentStacks.findIndex(s => s.virusId === template.virusId);
 
     if (stackIdx >= 0) {
       currentStacks[stackIdx] = {
         ...currentStacks[stackIdx],
-        count: currentStacks[stackIdx].count + template.replicateBatch,
+        count: currentStacks[stackIdx].count + qty,
       };
     } else {
       currentStacks.push({
@@ -428,16 +530,21 @@ export default function VirusPet() {
         virusId: template.virusId,
         virusName: template.virusName,
         family: template.family,
+        faction: template.faction,
+        role: template.role,
+        traitLabel: UNIT_ROLE_META[template.role].shortLabel,
+        speed: template.speed,
         tier: template.tier,
-        count: template.replicateBatch,
+        count: qty,
         baseHp: template.baseHp,
         baseAtk: template.baseAtk,
       });
     }
 
     const updatedHero = {
-      ...(pet.hero || heroArmy),
-      stacks: currentStacks.slice(0, 3),
+      ...heroArmy,
+      biomass: currentBiomass - biomassCost,
+      stacks: currentStacks.slice(0, 4),
       lastReplicated: new Date().toISOString(),
     };
     const updatedPet: VirusPetData = {
@@ -449,11 +556,56 @@ export default function VirusPet() {
     try {
       await updateDoc(doc(db, 'users', appUser.uid), {
         'pet.hero': updatedHero,
-        exp: userExp - template.replicateCostExp,
       });
       sfx.victory();
     } catch (e) {
       console.error('Failed to replicate troops:', e);
+    }
+  };
+
+  // Phase 1: Upgrade Bioreactor Lv.1 -> Lv.4 using Biomass directly from Virus Pet
+  const handleUpgradeBioreactor = async () => {
+    if (!pet || !appUser) return;
+    const bioLevel = Math.min(4, Math.max(1, heroArmy.bioreactorLevel || 1));
+    if (bioLevel >= 4) return;
+    const nextCfg = BIOREACTOR_LEVELS[bioLevel + 1];
+    const currentBiomass = Math.max(0, Number(heroArmy.biomass ?? 250));
+    if (!nextCfg || currentBiomass < nextCfg.upgradeCostBiomass) {
+      alert(`⚠️ Biomass ไม่พอสำหรับอัปเกรด ${nextCfg?.nameTh} (ต้องการ ${nextCfg?.upgradeCostBiomass} Bio)`);
+      return;
+    }
+
+    sfx.levelUp();
+    const updatedHero = {
+      ...heroArmy,
+      biomass: currentBiomass - nextCfg.upgradeCostBiomass,
+      bioreactorLevel: nextCfg.level,
+    };
+    setPet({ ...pet, hero: updatedHero });
+    try {
+      await updateDoc(doc(db, 'users', appUser.uid), { 'pet.hero': updatedHero });
+    } catch (e) {
+      console.error('Failed to upgrade bioreactor:', e);
+    }
+  };
+
+  // Phase 1: Claim Passive Biomass Harvest from Pet Citadel
+  const handleClaimPetHarvest = async () => {
+    if (!pet || !appUser) return;
+    const pending = computePendingCitadelHarvest(heroArmy, appUser.conqueredTiles || 0, 0);
+    if (pending.pendingBiomass <= 0) return;
+
+    sfx.correct();
+    const updatedHero = {
+      ...heroArmy,
+      biomass: Math.max(0, Number(heroArmy.biomass ?? 250)) + pending.pendingBiomass,
+      lastBiomassClaim: new Date().toISOString(),
+    };
+    setPet({ ...pet, hero: updatedHero });
+    try {
+      await updateDoc(doc(db, 'users', appUser.uid), { 'pet.hero': updatedHero });
+    } catch (e) {
+      console.error('Failed to claim pet harvest:', e);
     }
   };
 
@@ -483,6 +635,7 @@ export default function VirusPet() {
         'pet.isInjured': false,
         'pet.energy': updatedPet.energy,
         'pet.hunger': updatedPet.hunger,
+        'pet.hero.biomass': increment(25),
       });
     } else {
       sfx.wrong();
@@ -612,6 +765,19 @@ export default function VirusPet() {
           {/* Treasury, Morale & Empire Quick Launch */}
           <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 self-stretch md:self-auto justify-between md:justify-end">
             
+            {/* Biomass Treasury Pill (Phase 1) */}
+            <div className="px-3.5 py-1.5 rounded-2xl bg-slate-950/80 border border-emerald-500/40 flex items-center gap-2 shadow-inner">
+              <Sparkles className="w-4 h-4 text-emerald-400" />
+              <div>
+                <span className="text-[9px] text-slate-400 font-mono block leading-none">
+                  Biomass (Bio Lv.{heroArmy.bioreactorLevel || 1})
+                </span>
+                <span className="text-sm font-black text-emerald-300 font-mono">
+                  {Math.max(0, Number(heroArmy.biomass ?? 250)).toLocaleString()} Bio
+                </span>
+              </div>
+            </div>
+
             {/* EXP Treasury Pill */}
             <div className="px-3.5 py-1.5 rounded-2xl bg-slate-950/80 border border-amber-500/40 flex items-center gap-2 shadow-inner">
               <Coins className="w-4 h-4 text-amber-400 animate-pulse" />
@@ -627,9 +793,9 @@ export default function VirusPet() {
             <div className="px-3.5 py-1.5 rounded-2xl bg-slate-950/80 border border-cyan-500/40 flex items-center gap-2 shadow-inner">
               <Swords className="w-4 h-4 text-cyan-400" />
               <div>
-                <span className="text-[9px] text-slate-400 font-mono block leading-none">พลังรบ (CP)</span>
+                <span className="text-[9px] text-slate-400 font-mono block leading-none">พลังกองทัพ</span>
                 <span className="text-sm font-black text-cyan-300 font-mono">
-                  CP {combatPower}
+                  ⚡ {calculateArmyPower(heroArmy.stacks).toLocaleString()}
                 </span>
               </div>
             </div>
@@ -824,6 +990,25 @@ export default function VirusPet() {
                 <span className="text-[10px] font-black uppercase tracking-wider text-center">จำศีล (+40)</span>
               </button>
             </div>
+
+            {/* Phase 2: 1-Click Care All (+20 Biomass) & Peak Bio-Condition Indicator */}
+            <div className="pt-2 border-t border-slate-800/80 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={handleCareAll}
+                disabled={actionAnim !== null}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-md transition-all cursor-pointer active:scale-95"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>ดูแลครบวงจร (Care All • +20 Bio/ชม.)</span>
+              </button>
+
+              {(pet.hunger || 0) >= 80 && (pet.happiness || 0) >= 80 && (pet.energy || 0) >= 80 && (
+                <span className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-mono font-bold text-center">
+                  ✨ Peak Condition
+                </span>
+              )}
+            </div>
           </Card>
 
           {/* HoMM Empire Battle Attributes Summary */}
@@ -967,7 +1152,7 @@ export default function VirusPet() {
               </p>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <div className="px-3.5 py-1 rounded-xl border border-amber-500/40 bg-amber-950/40 text-amber-300 font-mono text-xs font-bold">
                 {combatStats.rankTitle}
               </div>
@@ -977,6 +1162,16 @@ export default function VirusPet() {
                   {combatStats.availablePoints}
                 </span>
               </div>
+              {combatStats.spentPoints > 0 && (
+                <button
+                  type="button"
+                  onClick={handleResetStats}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono font-bold text-cyan-300 cursor-pointer transition-all active:scale-95"
+                  title="รีเซ็ตแต้ม STR/VIT/AGI/DEX กลับเป็น 1 เพื่อจัดสรรใหม่ (ใช้ 50 Biomass)"
+                >
+                  🔄 รีเซ็ตแต้ม (50 Bio)
+                </button>
+              )}
             </div>
           </div>
 
@@ -1082,16 +1277,83 @@ export default function VirusPet() {
             </span>
           </div>
 
-          {/* 3 Stacks Creature Dwellings Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {/* Phase 1: Biomass Harvest & Bioreactor Controls */}
+          {(() => {
+            const bioLv = Math.min(4, Math.max(1, heroArmy.bioreactorLevel || 1));
+            const nextBio = bioLv < 4 ? BIOREACTOR_LEVELS[bioLv + 1] : null;
+            const currentBio = Math.max(0, Number(heroArmy.biomass ?? 250));
+            const pending = computePendingCitadelHarvest(heroArmy, appUser?.conqueredTiles || 0, 0);
+
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+                <div className="p-3.5 rounded-2xl bg-emerald-950/40 border border-emerald-500/35 flex items-center justify-between gap-2 text-xs font-mono">
+                  <div>
+                    <div className="text-emerald-300 font-bold">🧬 คลัง Biomass: {currentBio.toLocaleString()} Bio</div>
+                    <div className="text-[11px] text-slate-400">
+                      พร้อมเก็บเกี่ยว: <strong className="text-emerald-300">+{pending.pendingBiomass} Bio</strong> (+{pending.biomassPerHour}/ชม.)
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClaimPetHarvest}
+                    disabled={pending.pendingBiomass <= 0}
+                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    เก็บเกี่ยว
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-indigo-950/40 border border-indigo-500/35 flex items-center justify-between gap-2 text-xs font-mono">
+                  <div>
+                    <div className="text-indigo-300 font-bold">🏰 {BIOREACTOR_LEVELS[bioLv]?.nameTh}</div>
+                    <div className="text-[11px] text-slate-400">
+                      {nextBio ? `ถัดไป: ${nextBio.nameTh}` : 'อัปเกรดสูงสุดแล้ว (ปลดล็อก Tier 1–4)'}
+                    </div>
+                  </div>
+                  {nextBio && (
+                    <button
+                      type="button"
+                      onClick={handleUpgradeBioreactor}
+                      disabled={currentBio < nextBio.upgradeCostBiomass}
+                      className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-xs cursor-pointer shrink-0"
+                    >
+                      อัปเกรด ({nextBio.upgradeCostBiomass} Bio)
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* 4-Tier Faction Creature Dwellings Grid */}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+            {heroArmy.faction && VIRUS_FACTIONS[heroArmy.faction] && (
+              <span className={`px-3 py-1 rounded-full border font-bold ${VIRUS_FACTIONS[heroArmy.faction].badgeClass}`}>
+                {VIRUS_FACTIONS[heroArmy.faction].emoji} FACTION: {VIRUS_FACTIONS[heroArmy.faction].nameTh} ({VIRUS_FACTIONS[heroArmy.faction].nameEn})
+              </span>
+            )}
+            <Link
+              href="/student/empire"
+              className="px-3 py-1 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold transition-colors"
+            >
+              🏰 จัดการป้อม Garrison ใน Virus Empire →
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {(heroArmy.stacks || []).map((stack, idx) => {
-              const templateKey = stack.family === 'parvo' ? 'parvo' : stack.family === 'rabies' ? 'rabies' : 'corona';
+              const templateKey = stack.virusId || (stack.family === 'parvo' ? 'parvo' : stack.family === 'rabies' ? 'rabies' : 'corona');
               const template = VIRUS_UNIT_TEMPLATES[templateKey];
+              const roleMeta = stack.role ? UNIT_ROLE_META[stack.role] : undefined;
               const totalHp = stack.count * stack.baseHp;
               const totalAtk = stack.count * stack.baseAtk;
-              const tierLabel = stack.tier === 1 ? 'Tier 1: Swarm (ฝูง)' : stack.tier === 2 ? 'Tier 2: Core (แกนหลัก)' : 'Tier 3: Elite (หัวกะทิ)';
-              const tierColor = stack.tier === 1 ? 'border-emerald-500/40 text-emerald-300 bg-emerald-950/40' : stack.tier === 2 ? 'border-cyan-500/40 text-cyan-300 bg-cyan-950/40' : 'border-purple-500/40 text-purple-300 bg-purple-950/40';
-              const canReplicate = template && Number(appUser?.exp || 0) >= template.replicateCostExp;
+              const tierLabel = stack.tier === 1 ? 'Tier 1: Swarm' : stack.tier === 2 ? 'Tier 2: Core' : stack.tier === 3 ? 'Tier 3: Elite' : 'Tier 4: Champion 👑';
+              const tierColor = stack.tier === 1 ? 'border-emerald-500/40 text-emerald-300 bg-emerald-950/40' : stack.tier === 2 ? 'border-cyan-500/40 text-cyan-300 bg-cyan-950/40' : stack.tier === 3 ? 'border-purple-500/40 text-purple-300 bg-purple-950/40' : 'border-amber-500/50 text-amber-300 bg-amber-950/40';
+              const bioLv = Math.min(4, Math.max(1, heroArmy.bioreactorLevel || 1));
+              const currentBio = Math.max(0, Number(heroArmy.biomass ?? 250));
+              const batchQty = template ? (template.tier === 1 ? 10 : template.tier === 2 ? 5 : 1) : 1;
+              const bioCost = template ? batchQty * template.biomassCostPerUnit : 30;
+              const isLockedTier = Boolean(template && bioLv < template.requiredBioreactorLevel);
+              const canReplicate = Boolean(template && !isLockedTier && currentBio >= bioCost);
 
               return (
                 <div
@@ -1105,6 +1367,11 @@ export default function VirusPet() {
                         <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${tierColor}`}>
                           {tierLabel}
                         </span>
+                        {roleMeta && (
+                          <span className={`block w-fit mt-1 text-[9px] font-mono font-bold px-2 py-0.5 rounded-full border ${roleMeta.badgeClass}`}>
+                            {roleMeta.icon} {roleMeta.shortLabel}
+                          </span>
+                        )}
                         <h4 className="font-black text-white text-sm mt-1.5">{stack.virusName}</h4>
                         <span className="text-[10px] text-slate-400 font-mono capitalize">({stack.family})</span>
                       </div>
@@ -1139,20 +1406,27 @@ export default function VirusPet() {
                     </div>
                   </div>
 
-                  {/* Recruitment Action Button */}
+                  {/* Recruitment Action Button (Biomass - 0 EXP Burn!) */}
                   {template && (
-                    <Button
-                      onClick={() => handleReplicateTroops(templateKey)}
-                      disabled={!canReplicate}
-                      className={`w-full py-2.5 text-xs font-black uppercase flex items-center justify-center gap-1.5 rounded-xl transition-all cursor-pointer ${
-                        canReplicate
-                          ? 'bg-gradient-to-r from-rose-600 via-amber-600 to-rose-700 hover:from-rose-500 hover:to-amber-500 text-white shadow-md active:scale-95'
-                          : 'bg-slate-900 text-slate-600 border border-slate-800 cursor-not-allowed'
-                      }`}
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>เกณฑ์ทัพ +{template.replicateBatch} ({template.replicateCostExp} EXP)</span>
-                    </Button>
+                    isLockedTier ? (
+                      <div className="w-full py-2.5 text-[11px] font-mono font-bold text-amber-400 bg-slate-900 border border-slate-800 rounded-xl flex items-center justify-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>ต้อง Bioreactor Lv.{template.requiredBioreactorLevel}</span>
+                      </div>
+                    ) : (
+                      <Button
+                        onClick={() => handleReplicateTroops(templateKey)}
+                        disabled={!canReplicate}
+                        className={`w-full py-2.5 text-xs font-black uppercase flex items-center justify-center gap-1.5 rounded-xl transition-all cursor-pointer ${
+                          canReplicate
+                            ? 'bg-gradient-to-r from-cyan-600 via-emerald-600 to-teal-600 hover:from-cyan-500 hover:to-teal-500 text-white shadow-md active:scale-95'
+                            : 'bg-slate-900 text-slate-600 border border-slate-800 cursor-not-allowed'
+                        }`}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>เกณฑ์ทัพ +{batchQty} ({bioCost} Bio)</span>
+                      </Button>
+                    )
                   )}
                 </div>
               );
@@ -1341,22 +1615,67 @@ export default function VirusPet() {
         </Card>
       )}
 
-      {/* Facility 5: หอจดหมายเหตุชีววิทยา (Virology Archive & Mage Guild) */}
-      {activeFacility === 'archive' && (
-        <Card className="p-5 md:p-6 rounded-3xl border-2 border-purple-500/30 bg-gradient-to-b from-slate-900 via-slate-950 to-slate-950 shadow-xl space-y-4 animate-in fade-in duration-200">
+      {/* Facility 5: หอจดหมายเหตุชีววิทยา & สมาคมจอมเวท (Virology Archive & Mage Guild) */}
+      {activeFacility === 'archive' && (() => {
+        const myFactionId = heroArmy.faction || 'naked_fortress';
+        const myFaction = VIRUS_FACTIONS[myFactionId];
+        const counterTarget = VIRUS_FACTIONS[FACTION_COUNTER_MAP[myFactionId]];
+        const weekEvent = getCurrentHoMMWeekEvent();
+
+        return (
+        <Card className="p-5 md:p-6 rounded-3xl border-2 border-purple-500/30 bg-gradient-to-b from-slate-900 via-slate-950 to-slate-950 shadow-xl space-y-5 animate-in fade-in duration-200">
           
-          <div className="flex items-center gap-2 mb-2 border-b border-slate-800 pb-3">
-            <BookOpen className="w-5 h-5 text-purple-400" />
-            <h3 className="text-base font-black text-white">
-              หอจดหมายเหตุชีววิทยา: {pet.virusName} ({pet.family})
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div className="flex items-center gap-2">
+              <BookOpen className="w-5 h-5 text-purple-400" />
+              <h3 className="text-base font-black text-white">
+                สมาคมจอมเวท &amp; หอจดหมายเหตุ: {pet.virusName} ({pet.family})
+              </h3>
+            </div>
+            <span className={`text-[11px] font-mono font-bold px-3 py-1 rounded-full border ${myFaction.badgeClass}`}>
+              {myFaction.emoji} {myFaction.nameTh} ชนะทาง {counterTarget.emoji} {counterTarget.nameTh} (+20% ATK)
+            </span>
+          </div>
+
+          {/* Phase 3: Weekly HoMM World Event + Hero Bio-Spellbook */}
+          <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-950/50 via-slate-950 to-slate-950 border border-amber-500/35 flex items-start gap-3">
+            <span className="text-2xl shrink-0">{weekEvent.icon}</span>
+            <div className="text-xs">
+              <div className="text-[10px] font-mono uppercase text-amber-400 font-bold">
+                🌟 Weekly HoMM World Event • {weekEvent.titleEn}
+              </div>
+              <div className="font-black text-white mt-0.5">{weekEvent.titleTh}</div>
+              <p className="text-slate-300 mt-0.5">{weekEvent.effectSummary}</p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <div className="text-xs font-mono font-bold uppercase text-purple-300">
+              ✨ คัมภีร์เวทชีวภาพ (Hero Bio-Spellbook — ใช้ Morale ในศึก Empire Battle)
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {HERO_BIO_SPELLS.map(spell => (
+                <div key={spell.id} className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-black text-white flex items-center gap-1.5">
+                      <span>{spell.icon}</span>
+                      <span>{spell.nameTh}</span>
+                    </span>
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                      {spell.moraleCost} Morale
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">{spell.description}</p>
+                </div>
+              ))}
+            </div>
           </div>
 
           {virusInfo ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
               <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800 space-y-3">
                 <div>
-                  <span className="text-purple-300 font-bold block mb-0.5">🧬 สารพันธุกรรม & สัณฐานวิทยา (Genome):</span>
+                  <span className="text-purple-300 font-bold block mb-0.5">🧬 สารพันธุกรรม &amp; สัณฐานวิทยา (Genome):</span>
                   <span className="text-slate-300 font-mono">{virusInfo.genome || 'ssRNA / dsDNA'}</span>
                 </div>
                 <div>
@@ -1381,7 +1700,7 @@ export default function VirusPet() {
                   </span>
                 </div>
                 <div>
-                  <span className="text-purple-300 font-bold block mb-0.5">🔬 การวินิจฉัย & ป้องกัน:</span>
+                  <span className="text-purple-300 font-bold block mb-0.5">🔬 การวินิจฉัย &amp; ป้องกัน:</span>
                   <span className="text-slate-300 leading-relaxed">
                     {virusInfo.treatment || 'รักษาตามอาการ ร่วมกับการให้วัคซีนป้องกันและตรวจทางห้องปฏิบัติการ'}
                   </span>
@@ -1394,7 +1713,8 @@ export default function VirusPet() {
             </div>
           )}
         </Card>
-      )}
+        );
+      })()}
 
     </div>
   );

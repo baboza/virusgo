@@ -26,6 +26,7 @@ import {
   Eye,
   ArrowLeft,
   RefreshCw,
+  Search,
   X
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
@@ -64,6 +65,34 @@ export default function Leaderboard() {
   const [hasInitializedCohort, setHasInitializedCohort] = useState(false);
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
   const [profileImgError, setProfileImgError] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [refreshCooldown, setRefreshCooldown] = useState(0);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState(25);
+
+  // Cooldown ticker for Refresh button (prevents Refresh Storm)
+  useEffect(() => {
+    if (refreshCooldown <= 0) return;
+    const t = setInterval(() => {
+      setRefreshCooldown((c) => (c > 1 ? c - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [refreshCooldown]);
+
+  // Escape key closes Cadet Dossier
+  useEffect(() => {
+    if (!selectedProfile) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedProfile(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedProfile]);
+
+  // Reset pagination when switching tabs or searching
+  useEffect(() => {
+    setVisibleCount(25);
+  }, [activeTab, cohortTab, searchQuery]);
 
   const myYear = resolveUserYear(appUser);
 
@@ -75,12 +104,16 @@ export default function Leaderboard() {
     }
   }, [appUser, hasInitializedCohort]);
 
-  const LB_SESSION_CACHE_KEY = 'virusgo_leaderboard_cache_v2';
+  const LB_SESSION_CACHE_KEY = 'virusgo_leaderboard_cache_v3';
   const LB_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes session cache
   const LB_SUMMARY_TTL_MS = 10 * 60 * 1000; // 10 minutes Firestore 1-read summary doc
+  const LB_FORCE_REBUILD_COOLDOWN_MS = 60 * 1000; // 60s server-wide guard against Refresh Storms
 
   const fetchData = async (forceLive: boolean = false) => {
-    if (forceLive) setRefreshing(true);
+    if (forceLive) {
+      if (refreshCooldown > 0) return;
+      setRefreshing(true);
+    }
     try {
       // 1. Check browser sessionStorage cache first (0 Firestore Reads!)
       if (!forceLive && typeof window !== 'undefined') {
@@ -91,6 +124,7 @@ export default function Leaderboard() {
             if (Date.now() - (parsed.timestamp || 0) < LB_SESSION_TTL_MS && Array.isArray(parsed.leaders)) {
               setAllLeaders(parsed.leaders);
               setAllGuilds(parsed.guilds || []);
+              setLastUpdatedAt(parsed.updatedAtMs || parsed.timestamp || Date.now());
               setLoading(false);
               setRefreshing(false);
               return;
@@ -100,35 +134,39 @@ export default function Leaderboard() {
       }
 
       // 2. Check Firestore 1-Read Summary Document (`leaderboard/summary_v2`)
-      if (!forceLive) {
-        try {
-          const summarySnap = await getDoc(doc(db, 'leaderboard', 'summary_v2'));
-          if (summarySnap.exists()) {
-            const sData = summarySnap.data();
-            if (
-              Date.now() - Number(sData.updatedAtMs || 0) < LB_SUMMARY_TTL_MS &&
-              Array.isArray(sData.leaders) &&
-              sData.leaders.length > 0
-            ) {
-              setAllLeaders(sData.leaders);
-              setAllGuilds(sData.guilds || []);
-              if (typeof window !== 'undefined') {
-                sessionStorage.setItem(
-                  LB_SESSION_CACHE_KEY,
-                  JSON.stringify({
-                    timestamp: Date.now(),
-                    leaders: sData.leaders,
-                    guilds: sData.guilds || [],
-                  })
-                );
-              }
-              setLoading(false);
-              setRefreshing(false);
-              return;
+      // Even on forceLive, reuse summary_v2 if rebuilt within the last 60s (prevents 50-100x full-scan storms!)
+      try {
+        const summarySnap = await getDoc(doc(db, 'leaderboard', 'summary_v2'));
+        if (summarySnap.exists()) {
+          const sData = summarySnap.data();
+          const ageMs = Date.now() - Number(sData.updatedAtMs || 0);
+          const ttlToCheck = forceLive ? LB_FORCE_REBUILD_COOLDOWN_MS : LB_SUMMARY_TTL_MS;
+          if (
+            ageMs < ttlToCheck &&
+            Array.isArray(sData.leaders) &&
+            sData.leaders.length > 0
+          ) {
+            setAllLeaders(sData.leaders);
+            setAllGuilds(sData.guilds || []);
+            setLastUpdatedAt(Number(sData.updatedAtMs || Date.now()));
+            if (typeof window !== 'undefined') {
+              sessionStorage.setItem(
+                LB_SESSION_CACHE_KEY,
+                JSON.stringify({
+                  timestamp: Date.now(),
+                  updatedAtMs: Number(sData.updatedAtMs || Date.now()),
+                  leaders: sData.leaders,
+                  guilds: sData.guilds || [],
+                })
+              );
             }
+            if (forceLive) setRefreshCooldown(60);
+            setLoading(false);
+            setRefreshing(false);
+            return;
           }
-        } catch (_) {}
-      }
+        }
+      } catch (_) {}
 
       // 3. Full Refresh: Fetch Students + Guilds and rebuild 1-Read Summary Doc
       const q = query(collection(db, 'users'), where('role', '==', 'student'));
@@ -180,7 +218,6 @@ export default function Leaderboard() {
           id: u.id,
           uid: u.uid || u.id,
           fullname: u.fullname || u.displayName || 'Cadet',
-          email: u.email || '',
           photoURL: u.photoURL || '',
           year: cohortYear,
           continentId,
@@ -207,14 +244,18 @@ export default function Leaderboard() {
         };
       });
 
+      const nowMs = Date.now();
       setAllLeaders(enrichedUsers);
       setAllGuilds(gList);
+      setLastUpdatedAt(nowMs);
+      if (forceLive) setRefreshCooldown(60);
 
       if (typeof window !== 'undefined') {
         sessionStorage.setItem(
           LB_SESSION_CACHE_KEY,
           JSON.stringify({
-            timestamp: Date.now(),
+            timestamp: nowMs,
+            updatedAtMs: nowMs,
             leaders: enrichedUsers,
             guilds: gList,
           })
@@ -225,7 +266,7 @@ export default function Leaderboard() {
       if (appUser?.uid) {
         setDoc(doc(db, 'leaderboard', 'summary_v2'), {
           uid: appUser.uid,
-          updatedAtMs: Date.now(),
+          updatedAtMs: nowMs,
           leaders: enrichedUsers,
           guilds: gList,
         }).catch(() => {});
@@ -278,21 +319,35 @@ export default function Leaderboard() {
     return { title: 'Virology Master', subtitle: 'ปรมาจารย์ไวรัส', color: 'text-yellow-400', border: 'border-yellow-500/40', bg: 'bg-yellow-500/10', icon: '👑' };
   };
 
-  const getSortedLeaders = () => {
-    let sorted = [...leaders];
+  const currentLeaders = useMemo(() => {
+    const sorted = [...leaders];
     if (activeTab === 'global') sorted.sort((a, b) => b.globalExp - a.globalExp);
     else if (activeTab === 'solo') sorted.sort((a, b) => b.soloExp - a.soloExp);
     else if (activeTab === 'team') sorted.sort((a, b) => b.teamExp - a.teamExp);
     return sorted;
-  };
+  }, [leaders, activeTab]);
 
-  const currentLeaders = getSortedLeaders();
   const topThree = currentLeaders.slice(0, 3);
-  const remainingLeaders = currentLeaders.slice(3, 25);
 
-  // Current user ranking
+  // Current user ranking (always computed on full cohort list)
   const myIndex = currentLeaders.findIndex(l => l.uid === appUser?.uid || l.id === appUser?.uid);
   const myLeaderData = myIndex !== -1 ? currentLeaders[myIndex] : null;
+
+  // Filtered list for client-side search (0 Firestore reads)
+  const filteredLeaders = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return currentLeaders.map((leader, idx) => ({ leader, rank: idx + 1 }));
+    return currentLeaders
+      .map((leader, idx) => ({ leader, rank: idx + 1 }))
+      .filter(({ leader }) =>
+        (leader.fullname || '').toLowerCase().includes(q) ||
+        (leader.guildName || '').toLowerCase().includes(q) ||
+        (leader.pet?.nickname || '').toLowerCase().includes(q) ||
+        (leader.pet?.virusName || '').toLowerCase().includes(q)
+      );
+  }, [currentLeaders, searchQuery]);
+
+  const displayedLeaders = filteredLeaders.slice(0, visibleCount);
 
   const handleOpenProfile = (profile: any) => {
     setProfileImgError(false);
@@ -381,9 +436,11 @@ export default function Leaderboard() {
                 </span>
               )}
             </div>
-            <p className="text-xs sm:text-sm text-slate-400 font-mono mt-1 truncate">
-              {selectedProfile.email}
-            </p>
+            {selectedProfile.email && (
+              <p className="text-xs sm:text-sm text-slate-400 font-mono mt-1 truncate">
+                {selectedProfile.email}
+              </p>
+            )}
 
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5 mt-3.5">
               <span className="text-xs px-3 py-1.5 rounded-xl bg-cyan-950 text-cyan-300 border border-cyan-500/40 font-mono font-bold shadow-sm">
@@ -629,15 +686,26 @@ export default function Leaderboard() {
           </Link>
           <button
             type="button"
-            disabled={refreshing}
+            disabled={refreshing || refreshCooldown > 0}
             onClick={() => {
               sfx.click();
               fetchData(true);
             }}
-            className="p-2 rounded-2xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-all cursor-pointer disabled:opacity-50"
-            title="รีเฟรชข้อมูลคะแนนล่าสุด"
+            className="px-3 py-2 rounded-2xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/40 text-slate-300 hover:text-cyan-300 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 text-xs font-mono shrink-0"
+            title={
+              lastUpdatedAt
+                ? `อัปเดตล่าสุดเมื่อ ${new Date(lastUpdatedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}`
+                : 'รีเฟรชข้อมูลคะแนนล่าสุด'
+            }
           >
             <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-cyan-400' : ''}`} />
+            {refreshCooldown > 0 ? (
+              <span>{refreshCooldown}s</span>
+            ) : lastUpdatedAt ? (
+              <span className="hidden md:inline text-[11px] text-slate-400">
+                {new Date(lastUpdatedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            ) : null}
           </button>
         </div>
       </div>
@@ -1209,17 +1277,41 @@ export default function Leaderboard() {
             </div>
           )}
 
-          {/* ── LEADERBOARD LIST TABLE ───────────────────────────────────────── */}
+          {/* ── CLIENT-SIDE SEARCH BAR (0 Firestore Reads) ─────────────────── */}
+          <div className="flex items-center gap-2 max-w-md mx-auto">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ค้นหาชื่อนิสิต, กิลด์, หรือสัตว์เลี้ยง..."
+                className="w-full bg-slate-900/90 border border-slate-800 focus:border-amber-400/60 rounded-2xl pl-10 pr-9 py-2.5 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* ── LEADERBOARD LIST TABLE (Paginated 25/page for 60 FPS) ──────── */}
           <AnimatePresence mode="wait">
             <motion.div 
-              key={activeTab}
+              key={`${activeTab}-${cohortTab}`}
               variants={container}
               initial="hidden"
               animate="show"
               exit={{ opacity: 0, y: -20 }}
               className="space-y-3"
             >
-              {currentLeaders.map((leader, index) => {
+              {displayedLeaders.map(({ leader, rank }) => {
+                const index = rank - 1;
                 const isCurrentUser = appUser?.uid === leader.uid || appUser?.uid === leader.id;
                 const displayExp = activeTab === 'global' ? leader.globalExp : activeTab === 'solo' ? leader.soloExp : leader.teamExp;
                 const rankInfo = getRankTitle(leader.globalExp);
@@ -1364,9 +1456,24 @@ export default function Leaderboard() {
                 );
               })}
 
-              {currentLeaders.length === 0 && (
+              {filteredLeaders.length > visibleCount && (
+                <div className="pt-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      setVisibleCount((v) => v + 25);
+                    }}
+                    className="px-6 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-amber-400/50 text-xs sm:text-sm font-bold text-amber-300 transition-all cursor-pointer shadow-md"
+                  >
+                    แสดงเพิ่มเติม (+25 คน) • แสดงแล้ว {displayedLeaders.length}/{filteredLeaders.length}
+                  </button>
+                </div>
+              )}
+
+              {filteredLeaders.length === 0 && (
                 <div className="text-center text-slate-500 py-16 font-mono glass rounded-3xl border border-slate-800">
-                  ยังไม่มีข้อมูลการจัดอันดับสำหรับโหมดนี้
+                  {searchQuery ? `ไม่พบนิสิตที่ตรงกับ "${searchQuery}"` : 'ยังไม่มีข้อมูลการจัดอันดับสำหรับโหมดนี้'}
                 </div>
               )}
             </motion.div>

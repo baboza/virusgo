@@ -68,14 +68,22 @@ export {
 };
 
 const SPECIES_CATEGORIES = [
-  { id: 'all', label: 'ทั้งหมด', icon: '🌐', count: 12 },
-  { id: 'swine', label: 'สุกร', icon: '🐷', count: 3 },
-  { id: 'poultry', label: 'สัตว์ปีก', icon: '🐔', count: 2 },
-  { id: 'bovine', label: 'โค/กระบือ', icon: '🐮', count: 2 },
-  { id: 'companion', label: 'สัตว์เลี้ยง', icon: '🐶🐱', count: 3 },
-  { id: 'equine', label: 'ม้า', icon: '🐴', count: 1 },
-  { id: 'zoonosis', label: 'Zoonosis', icon: '☣️', count: 2 },
+  { id: 'all', label: 'ทั้งหมด', icon: '🌐', count: OUTBREAK_CASES.length },
+  { id: 'swine', label: 'สุกร', icon: '🐷', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'swine').length },
+  { id: 'poultry', label: 'สัตว์ปีก', icon: '🐔', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'poultry').length },
+  { id: 'bovine', label: 'โค/กระบือ', icon: '🐮', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'bovine').length },
+  { id: 'companion', label: 'สัตว์เลี้ยง', icon: '🐶🐱', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'companion').length },
+  { id: 'equine', label: 'ม้า', icon: '🐴', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'equine').length },
+  { id: 'zoonosis', label: 'Zoonosis', icon: '☣️', count: OUTBREAK_CASES.filter(c => c.speciesGroup === 'zoonosis').length },
 ];
+
+interface DecisionLogItem {
+  stepNum: number;
+  choiceText: string;
+  hpMod: number;
+  feedback: string;
+  isGood: boolean;
+}
 
 export default function OutbreakSim() {
   const { appUser } = useAuth();
@@ -85,20 +93,40 @@ export default function OutbreakSim() {
   const [step, setStep] = useState(0);
   const [farmHp, setFarmHp] = useState(80);
   const [score, setScore] = useState(0);
-  const [feedback, setFeedback] = useState<{ text: string; type: 'good' | 'bad' } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    type: 'good' | 'bad';
+    hpMod: number;
+    expGain: number;
+    nextStepIndex: number;
+    resultingHp: number;
+    resultingScore: number;
+  } | null>(null);
+  const [decisionLog, setDecisionLog] = useState<DecisionLogItem[]>([]);
+  const [completedCaseIds, setCompletedCaseIds] = useState<string[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [dailyInfo, setDailyInfo] = useState<DailyExpInfo | null>(null);
   const [awardedExp, setAwardedExp] = useState<number | null>(null);
+  const [awardedBiomass, setAwardedBiomass] = useState<number>(0);
 
   // Modal & Filter states
   const [showCaseModal, setShowCaseModal] = useState(false);
   const [selectedFilter, setSelectedFilter] = useState<string>('all');
   const [hologramMode, setHologramMode] = useState<'3d' | 'telemetry'>('3d');
 
-  // Initialize random scenario on mount
+  // Initialize random scenario + load completed cases from localStorage (0 Firestore reads)
   useEffect(() => {
     const randomIndex = Math.floor(Math.random() * OUTBREAK_CASES.length);
     setSelectedCaseIndex(randomIndex);
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('virusgo_outbreak_completed');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setCompletedCaseIds(parsed);
+        }
+      } catch (_) {}
+    }
   }, []);
 
   const currentCase = OUTBREAK_CASES[selectedCaseIndex] || OUTBREAK_CASES[0];
@@ -142,41 +170,75 @@ export default function OutbreakSim() {
     setFarmHp(80);
     setScore(0);
     setFeedback(null);
+    setDecisionLog([]);
     setIsSaving(false);
     setAwardedExp(null);
+    setAwardedBiomass(0);
     setShowCaseModal(false);
   }, [selectedCaseIndex]);
 
   const handleChoice = (opt: ScenarioOption) => {
+    if (feedback) return;
     const isGood = opt.hpMod > 0;
     if (isGood) sfx.correct();
     else sfx.wrong();
 
-    setFeedback({ text: opt.feedback, type: isGood ? 'good' : 'bad' });
-    setFarmHp(prev => Math.min(100, Math.max(0, prev + opt.hpMod)));
+    const nextHp = Math.min(100, Math.max(0, farmHp + opt.hpMod));
+    const expGain = isGood ? opt.exp : 0;
+    const nextScore = score + expGain;
+    const nextStepIndex = opt.next - 1;
 
-    if (isGood) {
-      setScore(prev => prev + opt.exp);
-    }
+    setFarmHp(nextHp);
+    setScore(nextScore);
+    setDecisionLog(prev => [
+      ...prev,
+      {
+        stepNum: step + 1,
+        choiceText: opt.text,
+        hpMod: opt.hpMod,
+        feedback: opt.feedback,
+        isGood,
+      },
+    ]);
+    setFeedback({
+      text: opt.feedback,
+      type: isGood ? 'good' : 'bad',
+      hpMod: opt.hpMod,
+      expGain,
+      nextStepIndex,
+      resultingHp: nextHp,
+      resultingScore: nextScore,
+    });
+  };
 
-    setTimeout(() => {
-      setFeedback(null);
-      const nextStep = opt.next - 1;
-      setStep(nextStep);
+  const handleProceedNextStep = () => {
+    if (!feedback) return;
+    sfx.click();
+    const { nextStepIndex, resultingHp, resultingScore } = feedback;
+    setFeedback(null);
+    setStep(nextStepIndex);
 
-      // Check if this action ends the game
-      if (nextStep >= scenarioSteps.length || Math.min(100, Math.max(0, farmHp + opt.hpMod)) <= 0) {
-        handleGameOver(score + (isGood ? opt.exp : 0));
+    if (nextStepIndex >= scenarioSteps.length || resultingHp <= 0) {
+      if (resultingHp > 0 && currentCase?.id) {
+        setCompletedCaseIds(prev => {
+          const next = prev.includes(currentCase.id) ? prev : [...prev, currentCase.id];
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('virusgo_outbreak_completed', JSON.stringify(next));
+          }
+          return next;
+        });
       }
-    }, 4000);
+      handleGameOver(resultingScore);
+    }
   };
 
   const handleGameOver = async (finalScore: number) => {
     if (appUser && !isSaving && finalScore > 0) {
       setIsSaving(true);
       try {
-        const res = await awardDailyCappedExp(appUser.uid, 'outbreak', 'Outbreak Simulator', finalScore, finalScore);
+        const res = await awardDailyCappedExp(appUser.uid, 'outbreak', `Outbreak: ${currentCase.title}`, finalScore, finalScore);
         setAwardedExp(res.awardedExp);
+        setAwardedBiomass(res.awardedExp > 0 ? Math.max(5, Math.round(res.awardedExp * 0.8)) : 0);
         setDailyInfo(prev => prev ? {
           ...prev,
           earnedToday: prev.earnedToday + res.awardedExp,
@@ -238,12 +300,19 @@ export default function OutbreakSim() {
         </div>
 
         {awardedExp !== null && awardedExp > 0 ? (
-          <div className="space-y-1">
-            <p className="text-xl text-slate-300 font-mono">
-              {isVictory ? `คุณจัดการวิกฤตินี้ได้อย่างยอดเยี่ยม ได้รับ +${awardedExp} EXP` : `โรคระบาดลุกลามเกินกำลัง (ได้รับ +${awardedExp} EXP)`}
-            </p>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-center gap-3 font-mono">
+              <span className="px-4 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-black text-lg">
+                +{awardedExp} EXP
+              </span>
+              {awardedBiomass > 0 && (
+                <span className="px-4 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 font-black text-lg">
+                  🧬 +{awardedBiomass} Empire Biomass
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-400 font-sans">
-              โควตา EXP วันนี้: {dailyInfo?.earnedToday || awardedExp} / {dailyInfo?.cap || 150} EXP
+              โควตา EXP วันนี้: {dailyInfo?.earnedToday || awardedExp} / {dailyInfo?.cap || 150} EXP • เคลียร์แล้ว {completedCaseIds.length}/{OUTBREAK_CASES.length} เคส
             </p>
           </div>
         ) : isPractice ? (
@@ -257,6 +326,39 @@ export default function OutbreakSim() {
           </div>
         ) : (
           <p className="text-slate-400 text-sm">คะแนนรวม: {score} แต้ม</p>
+        )}
+
+        {/* Decision Debriefing Timeline */}
+        {decisionLog.length > 0 && (
+          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 text-left space-y-3">
+            <div className="text-xs font-mono font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-2 border-b border-slate-800 pb-2">
+              <BookOpen className="w-4 h-4" />
+              <span>สรุปลำดับการตัดสินใจ (Epidemiology Debriefing Timeline)</span>
+            </div>
+            <div className="space-y-2.5">
+              {decisionLog.map((d, i) => (
+                <div
+                  key={i}
+                  className={`p-3 rounded-xl border text-xs space-y-1 ${
+                    d.isGood
+                      ? 'bg-emerald-950/30 border-emerald-500/30'
+                      : 'bg-rose-950/30 border-rose-500/30'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-mono font-bold">
+                    <span className={d.isGood ? 'text-emerald-300' : 'text-rose-300'}>
+                      ขั้นที่ {d.stepNum}: {d.isGood ? '✅ มาตรการเหมาะสม' : '❌ มาตรการผิดพลาด'}
+                    </span>
+                    <span className={d.hpMod >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      HP {d.hpMod >= 0 ? `+${d.hpMod}%` : `${d.hpMod}%`}
+                    </span>
+                  </div>
+                  <div className="text-white font-semibold">{d.choiceText}</div>
+                  <div className="text-slate-300 leading-relaxed">{d.feedback}</div>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
 
         {/* Action Buttons */}
@@ -420,6 +522,11 @@ export default function OutbreakSim() {
                               {isCurrent && (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-secondary/20 text-secondary border border-secondary/40 flex items-center gap-1">
                                   <CheckCircle2 className="w-3 h-3" /> กำลังเล่น
+                                </span>
+                              )}
+                              {!isCurrent && completedCaseIds.includes(c.id) && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 flex items-center gap-1">
+                                  ✅ เคลียร์แล้ว
                                 </span>
                               )}
                             </div>
@@ -707,21 +814,55 @@ export default function OutbreakSim() {
         ) : (
           <motion.div
             key="feedback"
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0 }}
-            className={`p-8 rounded-2xl border-2 text-center shadow-xl ${
+            className={`p-6 sm:p-8 rounded-3xl border-2 text-center shadow-xl space-y-4 ${
               feedback?.type === 'good'
                 ? 'bg-secondary/10 border-secondary text-secondary shadow-[0_0_30px_rgba(16,185,129,0.2)]'
                 : 'bg-danger/10 border-danger text-danger shadow-[0_0_30px_rgba(239,68,68,0.2)]'
             }`}
           >
-            <h3 className="text-xl sm:text-2xl font-black mb-4 uppercase tracking-widest">
+            <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-xs">
+              <span className={`px-3 py-1 rounded-full font-black border ${
+                feedback.hpMod >= 0
+                  ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                  : 'bg-rose-500/20 border-rose-400 text-rose-300'
+              }`}>
+                Biosecurity HP: {feedback.hpMod >= 0 ? `+${feedback.hpMod}%` : `${feedback.hpMod}%`} (คงเหลือ {feedback.resultingHp}%)
+              </span>
+              {feedback.expGain > 0 && (
+                <span className="px-3 py-1 rounded-full font-black bg-amber-500/20 border border-amber-400 text-amber-300">
+                  +{feedback.expGain} แต้ม
+                </span>
+              )}
+            </div>
+
+            <h3 className="text-xl sm:text-2xl font-black uppercase tracking-widest">
               {feedback?.type === 'good' ? 'SYSTEM OPTIMAL (การตัดสินใจถูกต้อง)' : 'CRITICAL ERROR (ข้อผิดพลาดร้ายแรง)'}
             </h3>
-            <p className="text-base sm:text-lg font-mono text-white/90 max-w-2xl mx-auto leading-relaxed">
+            <p className="text-sm sm:text-base font-mono text-white/90 max-w-2xl mx-auto leading-relaxed">
               {feedback?.text}
             </p>
+
+            <div className="pt-2">
+              <Button
+                size="lg"
+                onClick={handleProceedNextStep}
+                className={`font-black uppercase tracking-wider px-8 cursor-pointer active:scale-95 ${
+                  feedback.type === 'good'
+                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    : 'bg-rose-600 hover:bg-rose-500 text-white'
+                }`}
+              >
+                <span>
+                  {feedback.nextStepIndex >= scenarioSteps.length || feedback.resultingHp <= 0
+                    ? 'สรุปผลการควบคุมการระบาด'
+                    : 'ดำเนินการขั้นต่อไป'}
+                </span>
+                <ChevronRight className="w-4 h-4 ml-1.5" />
+              </Button>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>

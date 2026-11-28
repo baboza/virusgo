@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Users, Server, ShieldAlert, Trophy, Clock, XCircle, CheckCircle, BarChart3, HelpCircle, ArrowRight, Award, Sparkles, AlertCircle } from 'lucide-react';
+import { Users, Server, ShieldAlert, Trophy, Clock, XCircle, CheckCircle, BarChart3, HelpCircle, ArrowRight, ArrowLeft, Award, Sparkles, AlertCircle, Copy, Check } from 'lucide-react';
 import Link from 'next/link';
 import { sfx } from '@/utils/sound';
 import { useAuth } from '@/contexts/AuthContext';
@@ -21,7 +21,16 @@ import {
 } from 'firebase/firestore';
 import { useLiveTracking } from '@/hooks/useLiveTracking';
 import { ALL_15_CHAPTER_QUESTIONS } from '@/data/veterinaryVirologyContent';
-import { awardDailyCappedExp, getDailyExpInfo, DailyExpInfo } from '@/lib/dailyExpCap';
+import { awardDailyCappedExp, DAILY_EXP_CAPS, getTodayDateString } from '@/lib/dailyExpCap';
+
+function shuffle<T>(arr: T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
 
 const DEFAULT_QUESTIONS = ALL_15_CHAPTER_QUESTIONS.map(q => ({
   q: q.q,
@@ -57,18 +66,38 @@ export default function ClassroomBattle() {
   const [joinCode, setJoinCode] = useState('');
   const [roomData, setRoomData] = useState<any>(null);
   const [error, setError] = useState('');
-  const [dailyInfo, setDailyInfo] = useState<DailyExpInfo | null>(null);
   const [awardedExp, setAwardedExp] = useState<number | null>(null);
+  const [copiedPin, setCopiedPin] = useState(false);
 
-  useEffect(() => {
-    if (myUid) {
-      getDailyExpInfo(myUid, 'classroom-battle').then(setDailyInfo).catch(console.error);
+  // Zero-Read Daily EXP Cap (computed directly from AuthContext)
+  const capLimit = DAILY_EXP_CAPS['classroom-battle'] || 250;
+  const todayStr = getTodayDateString();
+  const initialEarnedToday = useMemo(() => {
+    const rec = (appUser as any)?.dailyGameExp;
+    if (rec && rec.date === todayStr) {
+      return Number(rec['classroom-battle']) || 0;
     }
-  }, [myUid]);
+    return 0;
+  }, [appUser, todayStr]);
+  const [earnedTodayState, setEarnedTodayState] = useState<number | null>(null);
+  const earnedToday = earnedTodayState !== null ? earnedTodayState : initialEarnedToday;
+  const isCapped = earnedToday >= capLimit;
+
   const [loading, setLoading] = useState(false);
   const [isHostMode, setIsHostMode] = useState(false);
   const [questions, setQuestions] = useState(DEFAULT_QUESTIONS);
   const [questionCountChoice, setQuestionCountChoice] = useState(10);
+  const [selectedChapter, setSelectedChapter] = useState<number | 'all'>('all');
+
+  const availableChapters = useMemo(() => {
+    const map = new Map<number, string>();
+    DEFAULT_QUESTIONS.forEach((q) => {
+      if (q.chapter && !map.has(q.chapter)) {
+        map.set(q.chapter, q.chapterTitle || `บทที่ ${q.chapter}`);
+      }
+    });
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+  }, []);
 
   // Match State
   const [timeLeft, setTimeLeft] = useState(20);
@@ -76,8 +105,15 @@ export default function ClassroomBattle() {
   const submittingRef = useRef(false);
   const rewardSavedRef = useRef(false);
 
-  const currentScore = roomData?.scores?.[myUid] || 0;
-  useLiveTracking('classroom-battle', `สถานะ: ${roomData?.status || 'waiting'} | ห้อง: ${roomCode || '-'} | คะแนน: ${currentScore}`);
+  // Quota-Conserving 3-Phase Live Tracking (max 3 writes/student instead of 25+!)
+  const trackingPhase = !roomCode
+    ? 'หน้าหลัก'
+    : roomData?.status === 'finished'
+    ? `จบการแข่งขัน | ห้อง ${roomCode}`
+    : roomData?.status === 'lobby'
+    ? `รอเริ่มใน Lobby | ห้อง ${roomCode}`
+    : `กำลังแข่งขัน | ห้อง ${roomCode}`;
+  useLiveTracking('classroom-battle', trackingPhase);
 
   // Synchronously uses bundled 150 balanced questions (0ms delay, 0 Firestore reads)
   useEffect(() => {
@@ -146,9 +182,9 @@ export default function ClassroomBattle() {
         const remaining = Math.max(0, Math.ceil((TIME_PER_QUESTION_MS - elapsed) / 1000));
         setTimeLeft(remaining);
         
-        // Auto submit for student if time expires and hasn't answered
+        // Lock student UI locally on timeout WITHOUT slamming Firestore with simultaneous -1 writes!
         if (!isHostMode && remaining === 0 && selectedAns === null && !submittingRef.current) {
-          handleAnswer(-1);
+          setSelectedAns(-1);
         }
       }, 300);
       return () => clearInterval(interval);
@@ -201,12 +237,17 @@ export default function ClassroomBattle() {
     };
     
     if (nextQ === 0) {
-      // Pick randomized pool based on question count choice and ensure choices are freshly shuffled
-      const pool = [...questions].sort(() => Math.random() - 0.5);
+      // Filter by selected chapter (if any), then Fisher-Yates shuffle both questions and options
+      const filteredPool =
+        selectedChapter === 'all'
+          ? questions
+          : questions.filter((q) => q.chapter === selectedChapter);
+      const sourcePool = filteredPool.length > 0 ? filteredPool : questions;
+      const pool = shuffle(sourcePool);
       const chosen = (questionCountChoice >= pool.length ? pool : pool.slice(0, questionCountChoice)).map(q => {
         const opts = [...(q.opts || [])];
         const correctText = opts[q.ans] !== undefined ? opts[q.ans] : opts[0];
-        const shuffledOpts = [...opts].sort(() => Math.random() - 0.5);
+        const shuffledOpts = shuffle(opts);
         const newAnsIdx = shuffledOpts.indexOf(correctText);
         return {
           ...q,
@@ -318,12 +359,15 @@ export default function ClassroomBattle() {
     }
 
     try {
-      await updateDoc(doc(db, 'rooms', roomCode), {
-        [`scores.${myUid}`]: increment(points),
+      const answerUpdates: Record<string, any> = {
         [`accuracy.${myUid}.total`]: increment(1),
-        [`accuracy.${myUid}.correct`]: increment(isCorrect ? 1 : 0),
         [`answers.${myUid}.${qIndex}`]: { ans: optIndex, time: timeUsedMs, correct: isCorrect }
-      });
+      };
+      if (isCorrect) {
+        answerUpdates[`scores.${myUid}`] = increment(points);
+        answerUpdates[`accuracy.${myUid}.correct`] = increment(1);
+      }
+      await updateDoc(doc(db, 'rooms', roomCode), answerUpdates);
     } catch(e) {
       console.error("Failed to update answer in Firestore:", e);
     } finally {
@@ -367,22 +411,37 @@ export default function ClassroomBattle() {
              earnedExp
            );
            setAwardedExp(res.awardedExp);
-           const fresh = await getDailyExpInfo(myUid, 'classroom-battle');
-           setDailyInfo(fresh);
+           setEarnedTodayState((prev) => (prev !== null ? prev : initialEarnedToday) + res.awardedExp);
          } catch(e) {
            console.error("Failed to save classroom battle reward:", e);
          }
        };
        save();
     }
-  }, [roomData?.status, isHostMode, myUid]);
+  }, [roomData?.status, isHostMode, myUid, initialEarnedToday]);
 
   // ================= RENDER LOGIC =================
 
   // Screen 1: Join or Create Room
   if (!roomCode || !roomData) {
     return (
-      <div className="max-w-4xl mx-auto mt-10 grid grid-cols-1 md:grid-cols-2 gap-8 px-4 pb-16">
+      <div className="max-w-4xl mx-auto mt-6 px-4 pb-16 space-y-6">
+        {/* Top Bar with Back & Daily EXP Quota */}
+        <div className="flex items-center justify-between gap-3 bg-slate-900/80 p-3.5 rounded-2xl border border-slate-800 backdrop-blur-md">
+          <Link href="/student/play">
+            <Button variant="secondary" className="font-bold text-xs sm:text-sm">
+              <ArrowLeft className="w-4 h-4 mr-1.5" /> กลับหน้ารวมด่าน
+            </Button>
+          </Link>
+          <div className="px-3 py-1.5 rounded-xl bg-slate-950/80 border border-slate-800 text-xs font-mono flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-yellow-400" />
+            <span className={isCapped ? 'text-emerald-400 font-bold' : 'text-white font-bold'}>
+              {earnedToday}/{capLimit} EXP
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
         {error && (
           <div className="col-span-1 md:col-span-2 p-4 bg-danger/20 text-danger border border-danger/40 rounded-2xl text-center text-sm font-bold flex items-center justify-center gap-2">
             <AlertCircle className="w-5 h-5 flex-shrink-0" />
@@ -476,10 +535,29 @@ export default function ClassroomBattle() {
             </div>
           </div>
 
+          <div className="w-full space-y-2">
+            <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block text-center">
+              เลือกบทเรียน (Chapter Filter)
+            </label>
+            <select
+              value={selectedChapter}
+              onChange={(e) => setSelectedChapter(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs sm:text-sm text-white font-bold focus:border-yellow-400 outline-none"
+            >
+              <option value="all">ทุกบทเรียน (บทที่ 1–15 • สุ่มรวม 150 ข้อ)</option>
+              {availableChapters.map(([chNum, chTitle]) => (
+                <option key={chNum} value={chNum}>
+                  บทที่ {chNum}: {chTitle}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <Button onClick={handleCreateRoom} disabled={loading} className="w-full bg-yellow-600 hover:bg-yellow-500 text-white font-black py-4 uppercase tracking-widest rounded-xl text-base shadow-lg shadow-yellow-600/30">
             {loading ? 'กำลังสร้างห้อง...' : 'เปิดห้องแข่งขันใหม่'}
           </Button>
         </Card>
+        </div>
       </div>
     );
   }
@@ -490,8 +568,22 @@ export default function ClassroomBattle() {
     return (
       <div className="max-w-3xl mx-auto mt-10 p-8 md:p-12 glass rounded-3xl border-2 border-pink-500/50 text-center shadow-2xl">
         <h2 className="text-xl font-black text-slate-400 uppercase tracking-widest mb-1">Classroom PIN</h2>
-        <div className="text-7xl md:text-8xl font-black text-white tracking-[0.2em] mb-4 text-glow font-mono select-all">
-          {roomCode}
+        <div className="inline-flex items-center gap-3 mb-4">
+          <div className="text-6xl md:text-8xl font-black text-white tracking-[0.2em] text-glow font-mono select-all">
+            {roomCode}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard.writeText(roomCode);
+              setCopiedPin(true);
+              setTimeout(() => setCopiedPin(false), 2000);
+            }}
+            className="p-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-pink-300 transition cursor-pointer"
+            title="คัดลอกรหัส PIN"
+          >
+            {copiedPin ? <Check className="w-6 h-6 text-emerald-400" /> : <Copy className="w-6 h-6" />}
+          </button>
         </div>
         <p className="text-pink-400 font-bold mb-8 text-xl flex items-center justify-center gap-2">
           <Users className="w-6 h-6" /> {playersCount} คนเข้าร่วมแล้ว
@@ -760,8 +852,49 @@ export default function ClassroomBattle() {
             </div>
 
             {(q as any)?.explanation && (
-              <div className="bg-slate-900/70 p-4 rounded-2xl border border-slate-700/60 mb-8 text-sm text-slate-300 leading-relaxed">
+              <div className="bg-slate-900/70 p-4 rounded-2xl border border-slate-700/60 mb-6 text-sm text-slate-300 leading-relaxed">
                 💡 <strong className="text-yellow-400 font-bold">คำอธิบายทางวิชาการ:</strong> {(q as any).explanation}
+              </div>
+            )}
+
+            {/* Option Distribution Bar Chart for Classroom Diagnostics */}
+            {q?.opts && (
+              <div className="mb-8 p-4 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-2.5">
+                <div className="text-xs font-mono font-bold text-slate-400 uppercase tracking-wider">
+                  สถิติการตอบของนิสิตในข้อนี้
+                </div>
+                {(() => {
+                  const ansObj = roomData.answers || {};
+                  const counts = q.opts.map((_: any, optI: number) =>
+                    Object.values(ansObj).filter((uAns: any) => uAns?.[qIndex]?.ans === optI).length
+                  );
+                  const totalAns = counts.reduce((sum: number, c: number) => sum + c, 0);
+                  return q.opts.map((optText: string, optI: number) => {
+                    const c = counts[optI];
+                    const pct = totalAns > 0 ? Math.round((c / totalAns) * 100) : 0;
+                    const isRightOpt = optI === q.ans;
+                    return (
+                      <div key={optI} className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className={`truncate pr-2 ${isRightOpt ? 'text-emerald-300' : 'text-slate-300'}`}>
+                            {String.fromCharCode(65 + optI)}. {optText} {isRightOpt ? '✅' : ''}
+                          </span>
+                          <span className="font-mono text-slate-400 shrink-0">
+                            {c} คน ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${
+                              isRightOpt ? 'bg-emerald-500' : 'bg-pink-500/70'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
               </div>
             )}
             
@@ -889,23 +1022,48 @@ export default function ClassroomBattle() {
           )}
         </div>
 
-        {/* My Reward & Daily Cap Summary */}
-        {!isHostMode && (
-          <div className="mb-6 p-4 rounded-2xl bg-slate-900/90 border border-slate-700/80 max-w-md mx-auto space-y-2 text-center">
-            <div className="text-xs text-slate-400">
-              ผู้เข้าแข่งขัน: <span className="font-bold text-pink-400">{effectiveName}</span>
-            </div>
-            <div className="text-sm font-bold text-yellow-300">
-              {awardedExp !== null ? (awardedExp > 0 ? `🎉 ได้รับ +${awardedExp} EXP จากการแข่งขัน!` : 'โหมดฝึกฝน (+0 EXP)') : 'คำนวณ EXP สำเร็จ'}
-            </div>
-            {dailyInfo && (
-              <div className="text-xs text-slate-400 font-mono">
-                โควตา Classroom Battle วันนี้: <span className="text-cyan-400 font-bold">{dailyInfo.earnedToday}</span> / {dailyInfo.cap} EXP
-                {dailyInfo.isCapped && <span className="text-amber-400 ml-2">(รับครบโควตาวันนี้แล้ว)</span>}
+        {/* My Rank, Reward & Daily Cap Summary */}
+        {!isHostMode && (() => {
+          const myFinalRank = sortedPlayers.findIndex((p: any) => p.uid === myUid) + 1;
+          const myFinalScore = roomData.scores?.[myUid] || 0;
+          const myAcc = roomData.accuracy?.[myUid];
+          const myAccPct = myAcc && myAcc.total > 0 ? Math.round((myAcc.correct / myAcc.total) * 100) : 0;
+          return (
+            <div className="mb-6 p-5 rounded-2xl bg-slate-900/90 border border-slate-700/80 max-w-lg mx-auto space-y-3 text-center">
+              <div className="text-xs text-slate-400">
+                ผู้เข้าแข่งขัน: <span className="font-bold text-pink-400">{effectiveName}</span>
               </div>
-            )}
-          </div>
-        )}
+              <div className="grid grid-cols-3 gap-2 py-2 border-y border-slate-800">
+                <div>
+                  <div className="text-[11px] text-slate-400">อันดับของคุณ</div>
+                  <div className="text-lg font-black font-mono text-yellow-400">#{myFinalRank || '-'}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-400">คะแนนรวม</div>
+                  <div className="text-lg font-black font-mono text-white">{myFinalScore}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-400">ความแม่นยำ</div>
+                  <div className="text-lg font-black font-mono text-emerald-400">{myAccPct}%</div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <div className="text-sm font-bold text-yellow-300 bg-amber-950/50 border border-amber-500/40 px-3.5 py-1.5 rounded-xl">
+                  {awardedExp !== null ? (awardedExp > 0 ? `🎉 +${awardedExp} EXP` : 'โหมดฝึกฝน (+0 EXP)') : 'กำลังคำนวณ EXP...'}
+                </div>
+                {awardedExp !== null && awardedExp > 0 && (
+                  <div className="text-sm font-bold text-emerald-300 bg-emerald-950/50 border border-emerald-500/40 px-3.5 py-1.5 rounded-xl">
+                    🧬 +{Math.round(awardedExp * 0.8)} Empire Biomass
+                  </div>
+                )}
+              </div>
+              <div className="text-xs text-slate-400 font-mono">
+                โควตา Classroom Battle วันนี้: <span className="text-cyan-400 font-bold">{earnedToday}</span> / {capLimit} EXP
+                {isCapped && <span className="text-amber-400 ml-2">(รับครบโควตาวันนี้แล้ว)</span>}
+              </div>
+            </div>
+          );
+        })()}
 
         <Link href="/student/play" className="inline-block mt-4">
           <Button variant="outline" className="border-slate-600 text-slate-300 py-4 px-12 font-bold uppercase tracking-widest hover:bg-slate-800 rounded-2xl shadow-lg">

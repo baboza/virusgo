@@ -32,12 +32,22 @@ import { getDailyEmpireInfo, DAILY_EMPIRE_ATTACK_LIMIT, getTodayDateString } fro
 import { getEffectivePetStats } from '@/lib/petBalance';
 import { 
   BIO_ARTIFACTS, 
+  UNIT_ROLE_META,
+  HERO_BIO_SPELLS,
+  HeroBioSpell,
+  getCurrentHoMMWeekEvent,
+  getGuildAuraBuffs,
+  hasFactionAdvantage,
+  resolveVirusFaction,
+  calculateArmyPower,
+  simulateAutoResolve,
   getDefaultHeroArmy, 
   ensureViableArmy,
   generateWildDefenderArmy, 
   calculateAttackDamage, 
   calculateRetaliationDamage, 
-  applyDamageToStack 
+  applyDamageToStack,
+  calculateBuddingRegen,
 } from '@/lib/heroArmy';
 import { ALL_15_CHAPTER_QUESTIONS } from '@/data/veterinaryVirologyContent';
 
@@ -148,6 +158,35 @@ function BattleContent() {
     isCrit?: boolean;
     isRetaliation?: boolean;
   } | null>(null);
+
+  // ── Phase 3 & 5: HoMM Tactical State (Morale, Spells, Defend, Weekly Event, Guild Aura) ──
+  const weekEvent = useMemo(() => getCurrentHoMMWeekEvent(), []);
+  const guildAura = useMemo(() => {
+    if (typeof window === 'undefined') return getGuildAuraBuffs(0);
+    const cachedLv = Number(sessionStorage.getItem('virusgo_guild_citadel_lv') || 0);
+    return getGuildAuraBuffs(cachedLv);
+  }, []);
+  const [morale, setMorale] = useState<number>(() => Math.min(3, (weekEvent.startingMoraleBonus || 0) + guildAura.startingMoraleBonus));
+  const [interferonShieldActive, setInterferonShieldActive] = useState<boolean>(false);
+  const [defendingStackId, setDefendingStackId] = useState<string | null>(null);
+
+  const initiativeQueue = useMemo(() => {
+    const atkItems = attackerStacks
+      .filter(s => s.count > 0)
+      .map(s => ({ ...s, side: 'attacker' as const, effSpeed: s.speed || (s.tier * 2 + 3) }));
+    const defItems = defenderStacks
+      .filter(s => s.count > 0)
+      .map(s => ({ ...s, side: 'defender' as const, effSpeed: s.speed || (s.tier * 2 + 2) }));
+    return [...atkItems, ...defItems].sort((a, b) => b.effSpeed - a.effSpeed);
+  }, [attackerStacks, defenderStacks]);
+
+  const canAutoResolve = useMemo(() => {
+    if (gameState !== 'playing') return false;
+    if (defenderInfo.isBoss || defenderInfo.isPlayer || isHeroDuel) return false;
+    const atkPower = calculateArmyPower(attackerStacks);
+    const defPower = Math.max(1, calculateArmyPower(defenderStacks));
+    return atkPower >= defPower * 2.2;
+  }, [gameState, defenderInfo.isBoss, defenderInfo.isPlayer, isHeroDuel, attackerStacks, defenderStacks]);
 
   const hasInitializedRef = useRef(false);
 
@@ -428,6 +467,18 @@ function BattleContent() {
     if (attackerHero.equipment?.armor && BIO_ARTIFACTS[attackerHero.equipment.armor]?.retaliationReduction) {
       enemyDmg = Math.max(1, Math.round(enemyDmg * (1 - BIO_ARTIFACTS[attackerHero.equipment.armor].retaliationReduction!)));
     }
+    const shieldTags: string[] = [];
+    if (defendingStackId === activeAttacker.id) {
+      enemyDmg = Math.max(1, Math.round(enemyDmg * 0.65));
+      shieldTags.push('🛡️ Defend -35%');
+      setDefendingStackId(null);
+    }
+    if (interferonShieldActive) {
+      enemyDmg = Math.max(1, Math.round(enemyDmg * 0.50));
+      shieldTags.push('✨ Interferon -50%');
+      setInterferonShieldActive(false);
+    }
+    setMorale(prev => Math.max(0, prev - 1));
     const atkResult = applyDamageToStack(activeAttacker, enemyDmg, attackerHero.equipment);
 
     // Visual feedback
@@ -441,7 +492,11 @@ function BattleContent() {
       isRetaliation: true,
     });
 
-    const newLog = `❌ ${reason} ${activeDefender.virusName} ฉวยโอกาสสวนกลับ โจมตีกองทัพของคุณ ${enemyDmg} DMG (-${atkResult.casualties} อนุภาค)!`;
+    const mitigationNote = [
+      atkResult.mitigatedByTank ? '🛡️ Tank -25%' : '',
+      ...shieldTags,
+    ].filter(Boolean).join(' • ');
+    const newLog = `❌ ${reason} ${activeDefender.virusName} ฉวยโอกาสสวนกลับ ${enemyDmg} DMG${mitigationNote ? ` [${mitigationNote}]` : ''} (-${atkResult.casualties} อนุภาค)!`;
     setCombatLog(prev => [newLog, ...prev.slice(0, 2)]);
 
     // Update attacker stacks
@@ -476,14 +531,37 @@ function BattleContent() {
 
     if (!activeAttacker || !activeDefender) return;
 
-    // 1. Calculate Forward Damage (Knowledge-boosted attack with capped Crit Rate <= 40%)
+    // 1. Calculate Forward Damage (Knowledge + Unit Roles + Faction Counter-Wheel + High Morale)
     const aCombat = getEffectivePetStats(appUser?.pet?.stats, appUser?.exp || 0);
-    const critChance = Math.min(0.40, aCombat.dex * 0.04);
+    const critChance = Math.min(0.40, aCombat.dex * 0.04 + (activeAttacker.role === 'ranged' ? 0.10 : 0));
     const isCrit = Math.random() < critChance;
-    const forwardDmg = calculateAttackDamage(activeAttacker, aCombat.str, isCrit, attackerHero.equipment);
+    const isSiegeTarget = Boolean(defenderInfo.isBoss || defenderInfo.isOutpost || defenderInfo.isPlayer);
+    const nextMorale = Math.min(3, morale + 1);
+    setMorale(nextMorale);
+    const moraleBonusPercent = nextMorale >= 2 ? 20 : 0;
+
+    const atkFaction = activeAttacker.faction || resolveVirusFaction(activeAttacker.family);
+    const defFaction = activeDefender.faction || resolveVirusFaction(activeDefender.family);
+    const factionAdv = hasFactionAdvantage(atkFaction, defFaction);
+
+    const forwardDmg = calculateAttackDamage(activeAttacker, aCombat.str, isCrit, attackerHero.equipment, {
+      isSiegeTarget,
+      defenderStack: activeDefender,
+      moraleBonusPercent,
+      guildAtkBonusPercent: guildAura.battleAtkBonusPercent,
+    });
     
-    // Apply damage to defender stack
+    // Apply damage to defender stack (Tank enemies mitigate 25%)
     const defResult = applyDamageToStack(activeDefender, forwardDmg, defenderEquipment);
+
+    // Budding Replication Passive: spawns new virions back into attacker stack
+    const buddingBonus = calculateBuddingRegen(activeAttacker, forwardDmg);
+    const nextAttackerStacks = buddingBonus > 0
+      ? attackerStacks.map(s => s.id === activeAttacker.id ? { ...s, count: s.count + buddingBonus } : s)
+      : attackerStacks;
+    if (buddingBonus > 0) {
+      setAttackerStacks(nextAttackerStacks);
+    }
 
     // Flawless Strike: Player answered correctly! Defender is stunned and CANNOT retaliate.
     setShowDamageAnim({
@@ -494,7 +572,18 @@ function BattleContent() {
     });
 
     // Update Logs
-    let logMsg = `⚔️ โจมตีแม่นยำ! ${activeAttacker.virusName} โจมตี ${activeDefender.virusName} ${forwardDmg} DMG (-${defResult.casualties} อนุภาค)${isCrit ? ' [CRITICAL!]' : ''}`;
+    const tags = [
+      activeAttacker.role === 'siege' && isSiegeTarget ? '🏰 Siege +40%' : '',
+      activeAttacker.role === 'assassin' ? '⚡ Pierce +15%' : '',
+      activeAttacker.role === 'ranged' ? '🏹 Ranged' : '',
+      factionAdv ? '🔥 Faction +20%' : '',
+      moraleBonusPercent > 0 ? '🦅 High Morale +20%' : '',
+    ].filter(Boolean);
+    const roleTag = tags.length > 0 ? ` [${tags.join(' • ')}]` : '';
+    let logMsg = `⚔️ โจมตีแม่นยำ! ${activeAttacker.virusName}${roleTag} โจมตี ${activeDefender.virusName} ${forwardDmg} DMG (-${defResult.casualties} อนุภาค)${isCrit ? ' [CRITICAL!]' : ''}`;
+    if (buddingBonus > 0) {
+      logMsg += ` | 🧬 Budding เพิ่มพล +${buddingBonus} ตัว!`;
+    }
     if (defResult.remainingCount > 0) {
       logMsg += ` | ศัตรูติดสถานะมึนงง ไม่สามารถสวนกลับได้!`;
     } else {
@@ -516,7 +605,7 @@ function BattleContent() {
 
     if (allDefendersDead) {
       setGameState('won');
-      claimTile(attackerStacks);
+      claimTile(nextAttackerStacks);
     } else {
       // Re-target if current target was destroyed
       if (defResult.remainingCount <= 0) {
@@ -559,6 +648,88 @@ function BattleContent() {
       const hasScroll = attackerHero.equipment?.scroll === 'polymerase_scroll';
       setTimeLeft(calcTurnTime(aCombat.agi, hasScroll));
     }, 1200);
+  };
+
+  // Phase 3: Defend Action (+35% DEF on next enemy hit & +1 Morale)
+  const handleDefendStance = () => {
+    if (gameState !== 'playing') return;
+    const activeAttacker = attackerStacks.find(s => s.id === selectedAttackerId && s.count > 0) || attackerStacks.find(s => s.count > 0);
+    if (!activeAttacker) return;
+    sfx.click();
+    setDefendingStackId(activeAttacker.id);
+    setMorale(prev => Math.min(3, prev + 1));
+    setCombatLog(prev => [
+      `🛡️ ${activeAttacker.virusName} ตั้งรับเต็มพิกัด! ลดดาเมจที่ได้รับ -35% และสะสม +1 Morale`,
+      ...prev.slice(0, 2),
+    ]);
+  };
+
+  // Phase 3: Cast Hero Bio-Spell (costs 2 Morale)
+  const handleCastBioSpell = (spell: HeroBioSpell) => {
+    if (gameState !== 'playing' || morale < spell.moraleCost) return;
+    sfx.correct();
+    setMorale(prev => Math.max(0, prev - spell.moraleCost));
+
+    if (spell.id === 'interferon_barrier') {
+      setInterferonShieldActive(true);
+      setCombatLog(prev => [
+        `✨ ร่ายเวท ${spell.icon} ${spell.nameTh}! กองทัพได้รับเกราะลดความเสียหาย -50% ในเทิร์นถัดไป`,
+        ...prev.slice(0, 2),
+      ]);
+      return;
+    }
+
+    if (spell.id === 'accelerated_replication') {
+      const activeAttacker = attackerStacks.find(s => s.id === selectedAttackerId && s.count > 0) || attackerStacks.find(s => s.count > 0);
+      if (!activeAttacker) return;
+      const bonus = Math.max(3, Math.ceil(activeAttacker.count * 0.20));
+      setAttackerStacks(prev =>
+        prev.map(s => (s.id === activeAttacker.id ? { ...s, count: s.count + bonus } : s))
+      );
+      setCombatLog(prev => [
+        `🧬 ร่ายเวท ${spell.icon} ${spell.nameTh}! เพาะพันธุ์ ${activeAttacker.virusName} เพิ่ม +${bonus} อนุภาคทันที!`,
+        ...prev.slice(0, 2),
+      ]);
+      return;
+    }
+
+    if (spell.id === 'cytokine_storm') {
+      const totalPower = Math.max(120, Math.round(calculateArmyPower(attackerStacks) * 0.25));
+      let totalCas = 0;
+      const nextDefenders = defenderStacks.map(s => {
+        if (s.count <= 0) return s;
+        const res = applyDamageToStack(s, totalPower, defenderEquipment);
+        totalCas += res.casualties;
+        return { ...s, count: res.remainingCount };
+      });
+      setDefenderStacks(nextDefenders);
+      setCombatLog(prev => [
+        `🌪️ ร่ายเวท ${spell.icon} ${spell.nameTh}! พายุไซโตไคน์ซัดทุกกองทัพศัตรู ${totalPower} AoE DMG (-${totalCas} อนุภาครวม)!`,
+        ...prev.slice(0, 2),
+      ]);
+      if (nextDefenders.every(s => s.count <= 0)) {
+        setGameState('won');
+        claimTile(attackerStacks);
+      } else {
+        const nextLivingDef = nextDefenders.find(s => s.count > 0);
+        if (nextLivingDef) setSelectedDefenderId(nextLivingDef.id);
+      }
+    }
+  };
+
+  // Phase 3: Quick Auto-Resolve for overwhelming armies on Neutral tiles
+  const handleAutoResolve = () => {
+    if (!canAutoResolve) return;
+    sfx.correct();
+    const { survivingStacks, totalCasualties } = simulateAutoResolve(attackerStacks, defenderStacks);
+    setAttackerStacks(survivingStacks);
+    setDefenderStacks(prev => prev.map(s => ({ ...s, count: 0 })));
+    setCombatLog(prev => [
+      `⚡ AUTO-RESOLVE! กองทัพเหนือกว่ามาก บดขยี้ศัตรูทันที (สูญเสียเพียง ${totalCasualties} อนุภาค)`,
+      ...prev.slice(0, 2),
+    ]);
+    setGameState('won');
+    claimTile(survivingStacks);
   };
 
   const handleAnswer = (choice: string) => {
@@ -695,6 +866,8 @@ function BattleContent() {
     const isPangaeaWar = activeContinent === 'pangaea';
     const coordField = isPangaeaWar ? 'pet.pangaeaTileCoord' : 'pet.currentTileCoord';
     const conqueredField = isPangaeaWar ? 'pangaeaConqueredTiles' : 'conqueredTiles';
+    const baseBiomass = tile.isCitadel ? 180 : isOutpostTile ? 140 : tile.type === 'boss' ? 120 : tile.type === 'player' ? 90 : 60;
+    const biomassReward = Math.round(baseBiomass * (1 + (weekEvent.battleBiomassBonusPercent || 0) / 100));
     const userRef = doc(db, 'users', appUser.uid);
     await updateDoc(userRef, {
       exp: increment(expReward),
@@ -703,6 +876,7 @@ function BattleContent() {
       sessionsCount: increment(1),
       lastPlayedAt: Date.now(),
       'pet.hero.stacks': survivingTroops,
+      'pet.hero.biomass': increment(biomassReward),
       [coordField]: cleanCoordId,
     });
 
@@ -814,8 +988,45 @@ function BattleContent() {
         </div>
       </div>
 
-      {/* Battle Arena Field (HoMM 3-Stack Armies) */}
-      <div className="flex-1 flex flex-col lg:flex-row items-center justify-between gap-6 p-4 sm:p-6 pt-24 z-10 max-w-7xl mx-auto w-full">
+      {/* Battle Arena Field (HoMM Tactical Armies) */}
+      <div className="flex-1 flex flex-col items-center justify-center gap-4 p-4 sm:p-6 pt-24 z-10 max-w-7xl mx-auto w-full">
+        {/* Phase 3: Initiative Queue Strip + Auto-Resolve Trigger */}
+        <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-900/80 border border-slate-800/90 backdrop-blur-md">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            <span className="text-[10px] font-mono font-black uppercase text-slate-400 shrink-0 mr-1">
+              ⚡ INITIATIVE:
+            </span>
+            {initiativeQueue.slice(0, 7).map((u, idx) => (
+              <span
+                key={`${u.side}_${u.id}_${idx}`}
+                className={`text-[10px] font-mono px-2 py-0.5 rounded-lg border shrink-0 flex items-center gap-1 ${
+                  u.side === 'attacker'
+                    ? u.id === selectedAttackerId
+                      ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 font-bold'
+                      : 'bg-cyan-950/50 border-cyan-500/30 text-cyan-300'
+                    : 'bg-rose-950/50 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                <span>{u.role && UNIT_ROLE_META[u.role] ? UNIT_ROLE_META[u.role].icon : '🦠'}</span>
+                <span className="truncate max-w-[85px]">{u.virusName.split(' ')[0]}</span>
+                <span className="text-[9px] opacity-75">SPD {u.effSpeed}</span>
+              </span>
+            ))}
+          </div>
+
+          {canAutoResolve && (
+            <button
+              type="button"
+              onClick={handleAutoResolve}
+              className="px-3 py-1 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-slate-950 font-black text-[11px] font-mono uppercase tracking-wider shadow-md cursor-pointer transition-all active:scale-95 shrink-0"
+              title="กำลังพลเหนือกว่าศัตรูมากกว่า 2.2 เท่า สามารถกดตีด่วนเพื่อยึดเซกเตอร์ได้ทันที"
+            >
+              ⚡ AUTO-RESOLVE (ตีด่วน)
+            </button>
+          )}
+        </div>
+
+        <div className="w-full flex flex-col lg:flex-row items-center justify-between gap-6">
         
         {/* Attacker Hero & 3 Stacks (Player Left Side) */}
         <div className="w-full lg:w-[45%] flex flex-col items-center">
@@ -886,8 +1097,13 @@ function BattleContent() {
                       <SVGVirus type={familyToVirusType(stack.family)} className="w-full h-full" />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-black text-xs text-white">{stack.virusName}</span>
+                        {stack.role && UNIT_ROLE_META[stack.role] && (
+                          <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full border ${UNIT_ROLE_META[stack.role].badgeClass}`}>
+                            {UNIT_ROLE_META[stack.role].icon} {UNIT_ROLE_META[stack.role].shortLabel}
+                          </span>
+                        )}
                         {isSelected && !isDead && (
                           <span className="text-[9px] font-black px-1.5 py-0.2 rounded-full bg-cyan-500 text-slate-950">
                             ⚔️ ACTIVE
@@ -1002,8 +1218,13 @@ function BattleContent() {
                       <SVGVirus type={familyToVirusType(stack.family)} className="w-full h-full text-red-400" />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-black text-xs text-white">{stack.virusName}</span>
+                        {stack.role && UNIT_ROLE_META[stack.role] && (
+                          <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full border ${UNIT_ROLE_META[stack.role].badgeClass}`}>
+                            {UNIT_ROLE_META[stack.role].icon} {UNIT_ROLE_META[stack.role].shortLabel}
+                          </span>
+                        )}
                         {isSelected && !isDead && (
                           <span className="text-[9px] font-black px-1.5 py-0.2 rounded-full bg-red-600 text-white flex items-center gap-1">
                             <Crosshair className="w-2.5 h-2.5" /> TARGET
@@ -1048,12 +1269,71 @@ function BattleContent() {
             })}
           </div>
         </div>
+        </div>
       </div>
 
       {/* Quiz UI / Victory / Defeat Panel */}
       <div className="bg-slate-900/95 border-t border-slate-800 rounded-t-3xl p-5 sm:p-7 flex flex-col z-10 relative backdrop-blur-md">
         {gameState === 'playing' ? (
           <>
+            {/* Phase 3: HoMM Hero Morale & Bio-Spellbook Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800/80">
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="px-2.5 py-1 rounded-xl bg-amber-950/60 border border-amber-500/40 text-xs font-mono flex items-center gap-1.5">
+                  <span>🦅</span>
+                  <span className="text-amber-200 font-bold">Morale:</span>
+                  <span className="flex items-center gap-0.5">
+                    {[0, 1, 2].map(i => (
+                      <span
+                        key={i}
+                        className={`w-2.5 h-2.5 rounded-full ${
+                          i < morale ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]' : 'bg-slate-800 border border-slate-700'
+                        }`}
+                      />
+                    ))}
+                  </span>
+                  {morale >= 2 && <span className="text-[10px] text-emerald-300 font-bold">+20% ATK!</span>}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleDefendStance}
+                  className={`px-3 py-1 rounded-xl text-xs font-mono font-bold border transition-all cursor-pointer active:scale-95 ${
+                    defendingStackId === selectedAttackerId
+                      ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                      : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-200'
+                  }`}
+                  title="ตั้งรับลดดาเมจ -35% ในเทิร์นถัดไป และสะสม +1 Morale"
+                >
+                  🛡️ Defend (-35% DMG)
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {HERO_BIO_SPELLS.map(spell => {
+                  const canCast = morale >= spell.moraleCost;
+                  return (
+                    <button
+                      key={spell.id}
+                      type="button"
+                      onClick={() => handleCastBioSpell(spell)}
+                      disabled={!canCast}
+                      title={`${spell.nameTh}: ${spell.description} (ใช้ ${spell.moraleCost} Morale)`}
+                      className={`px-2.5 py-1 rounded-xl text-[11px] font-mono font-bold border transition-all flex items-center gap-1 ${
+                        canCast
+                          ? `${spell.badgeClass} cursor-pointer active:scale-95`
+                          : 'bg-slate-950/60 border-slate-800 text-slate-600 cursor-not-allowed'
+                      }`}
+                    >
+                      <span>{spell.icon}</span>
+                      <span className="hidden sm:inline">{spell.nameTh}</span>
+                      <span className="text-[9px] opacity-80">({spell.moraleCost})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 mb-4">
               <div className="text-base sm:text-xl font-bold text-white max-w-3xl leading-snug">
                 {currentQ.q}

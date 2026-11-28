@@ -107,10 +107,36 @@ export async function seedContinentVaultAndOutposts(
     seededOutposts++;
   }
 
-  if (seededGuardians > 0 || seededOutposts > 0) {
+  // Seed 16 Golden Bio-Treasure Chests across the 50x50 continent (Item 1)
+  const chestCoords = [
+    { x: 6, y: 14 }, { x: 14, y: 6 }, { x: 35, y: 6 }, { x: 43, y: 14 },
+    { x: 6, y: 35 }, { x: 14, y: 43 }, { x: 35, y: 43 }, { x: 43, y: 35 },
+    { x: 17, y: 17 }, { x: 32, y: 17 }, { x: 17, y: 32 }, { x: 32, y: 32 },
+    { x: 25, y: 12 }, { x: 25, y: 37 }, { x: 12, y: 25 }, { x: 37, y: 25 },
+  ];
+
+  let seededChests = 0;
+  for (const ch of chestCoords) {
+    const coord = `${ch.x},${ch.y}`;
+    if (playerOwnedCoords.has(coord)) continue;
+    const docId = toTileDocId(continentId, coord);
+    const chestTile: EmpireTile = {
+      id: coord,
+      x: ch.x,
+      y: ch.y,
+      continentId,
+      type: 'chest',
+      bonusExp: 35,
+      ownerName: `หีบสมบัติชีวภาพ (${cMeta.code})`,
+    };
+    batch.set(doc(db, 'empire_tiles', docId), chestTile);
+    seededChests++;
+  }
+
+  if (seededGuardians > 0 || seededOutposts > 0 || seededChests > 0) {
     await batch.commit();
   }
-  return { seededGuardians, seededOutposts };
+  return { seededGuardians, seededOutposts, seededChests };
 }
 
 /**

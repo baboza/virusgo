@@ -3,6 +3,9 @@ export type HomeContinentId = 'capsidia' | 'hemoria' | 'synapsia';
 export type ContinentId = HomeContinentId | 'pangaea';
 export type StudentCohortYear = 3 | 4 | 5;
 
+export type VirusFactionId = 'naked_fortress' | 'airborne_swarm' | 'shadow_latency' | 'hemorrhagic_titan';
+export type UnitRole = 'tank' | 'ranged' | 'assassin' | 'budding' | 'siege';
+
 export interface HeroEquipment {
   head?: string;    // e.g. 'capsomer_crown' (+HP)
   weapon?: string;  // e.g. 'glycoprotein_spike' (+ATK)
@@ -14,16 +17,25 @@ export interface HeroUnitStack {
   id: string;          // e.g. 'stack_1'
   virusId: string;     // e.g. 'cpv', 'fip', 'rabies'
   virusName: string;   // e.g. 'Parvovirus', 'Coronavirus', 'Rabies Virus'
-  family: string;      // 'parvo' | 'corona' | 'rabies' | 'retro'
+  family: string;      // 'parvo' | 'corona' | 'rabies' | 'retro' | etc.
+  faction?: VirusFactionId;
+  role?: UnitRole;
+  traitLabel?: string;
+  speed?: number;
   count: number;       // Number of virion particles in stack
-  tier: number;        // 1 (Swarm), 2 (Core), 3 (Elite)
+  tier: number;        // 1 (Swarm), 2 (Core), 3 (Elite), 4 (Signature Champion)
   baseHp: number;      // HP per single virion
   baseAtk: number;     // ATK per single virion
 }
 
 export interface HeroArmyData {
+  faction?: VirusFactionId;
   equipment?: HeroEquipment;
   stacks?: HeroUnitStack[];
+  biomass?: number;                       // HoMM Bio-Resource (replaces burning EXP)
+  bioreactorLevel?: number;               // 1..4 (unlocks T1..T4 recruitment & boosts growth)
+  dwellingPool?: Record<string, number>;  // Ready-to-recruit units per virusId
+  lastBiomassClaim?: string;              // Lazy timestamp for Biomass & Dwelling Growth
   lastReplicated?: string;
   lastPassiveRegen?: string;
 }

@@ -227,6 +227,24 @@ export default function StageSelect() {
       tag: 'แข่งสดทั้งห้อง',
       stage: 'LIVE',
       isLive: true
+    },
+    {
+      id: 'faction-war',
+      title: '4-Faction War (Live)',
+      titleTh: 'ศึกชิงพื้นที่ 4 ตระกูลไวรัสทั้งห้อง',
+      description: 'แบ่งนิสิตทั้งห้องเป็น 4 ตระกูลไวรัส ตอบคำถามสะสมพลังงานบุกยึดและป้องกันตารางพื้นที่ 36 ช่องสดบนจอโปรเจกเตอร์!',
+      icon: Users,
+      color: 'text-emerald-400',
+      glowColor: 'group-hover:border-emerald-500/60 group-hover:shadow-[0_0_30px_rgba(16,185,129,0.22)]',
+      border: 'border-emerald-500/40',
+      bg: 'bg-emerald-500/10 text-emerald-400',
+      badgeBg: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+      href: '/student/play/faction-war',
+      capKey: 'faction-war',
+      exp: '60 - 160 EXP',
+      tag: 'ศึกทีม 4 ตระกูล • 50-100 คน',
+      stage: 'WAR',
+      isLive: true
     }
   ];
 

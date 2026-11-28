@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { sfx } from '@/utils/sound';
 import { getViruses } from '@/lib/firebase/virusService';
 import { Virus } from '@/types';
 import { Card } from '@/components/ui/Card';
@@ -164,9 +165,17 @@ export default function LearningModule() {
   const [quizScore, setQuizScore] = useState<number>(0);
   const [isSubmittingToDb, setIsSubmittingToDb] = useState<boolean>(false);
   const [quizSuccessAlert, setQuizSuccessAlert] = useState<string | null>(null);
+  const modalBodyRef = useRef<HTMLDivElement | null>(null);
+  const virusesLoadedRef = useRef(false);
 
+  // Lazy-Load Viruses ONLY when user opens Codex tab or Chapter Pathogens tab (0 Firestore Reads for Curriculum-only study!)
   useEffect(() => {
+    const needsViruses = viewTab === 'codex' || (activeChapter !== null && modalTab === 'pathogens');
+    if (!needsViruses || virusesLoadedRef.current) return;
+    virusesLoadedRef.current = true;
+
     const fetchViruses = async () => {
+      setLoading(true);
       try {
         const data = await getViruses();
         setViruses(data);
@@ -176,12 +185,23 @@ export default function LearningModule() {
         }
       } catch (error) {
         console.error("Error fetching viruses:", error);
+        virusesLoadedRef.current = false;
       } finally {
         setLoading(false);
       }
     };
     fetchViruses();
-  }, []);
+  }, [viewTab, activeChapter, modalTab]);
+
+  // Escape key closes Chapter Study Modal
+  useEffect(() => {
+    if (!activeChapter) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActiveChapter(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeChapter]);
 
   const handleRandomizeSpotlight = () => {
     if (viruses.length === 0) return;
@@ -324,13 +344,23 @@ export default function LearningModule() {
     const isPassed = (score / chapterQuestions.length) >= 0.7; // 70% threshold (7/10)
     const isAlreadyCompleted = completedChapterIds.has(activeChapter.id);
 
+    // Smoothly scroll modal body to top so student sees score & feedback immediately
+    if (modalBodyRef.current) {
+      modalBodyRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
     if (isPassed) {
-      setQuizSuccessAlert(`ยินดีด้วย! คุณผ่านการทดสอบประจำ${activeChapter.chapterNumber} ด้วยคะแนน ${score}/${chapterQuestions.length} ข้อ (${Math.round((score / chapterQuestions.length) * 100)}%) ได้รับ +50 EXP!`);
+      sfx.levelUp();
+      setQuizSuccessAlert(
+        isAlreadyCompleted
+          ? `ยอดเยี่ยม! คุณทบทวน${activeChapter.chapterNumber} ผ่านเกณฑ์ด้วยคะแนน ${score}/${chapterQuestions.length} ข้อ (${Math.round((score / chapterQuestions.length) * 100)}%)`
+          : `ยินดีด้วย! คุณผ่านการทดสอบประจำ${activeChapter.chapterNumber} ด้วยคะแนน ${score}/${chapterQuestions.length} ข้อ (${Math.round((score / chapterQuestions.length) * 100)}%) ได้รับ +50 EXP และ 🧬 +40 Empire Biomass!`
+      );
       
       // Update local state immediately
       setCompletedChapterIds(prev => new Set(prev).add(activeChapter.id));
 
-      // Save to Firebase atomically
+      // Save to Firebase atomically (EXP + Empire Biomass in the exact same updateDoc = 0 extra writes!)
       if (appUser?.uid && !isAlreadyCompleted) {
         setIsSubmittingToDb(true);
         try {
@@ -339,6 +369,7 @@ export default function LearningModule() {
             completedLessons: arrayUnion(`ch_${activeChapter.id}`),
             exp: increment(50),
             score: increment(50),
+            'pet.hero.biomass': increment(40),
           });
         } catch (err) {
           console.error("Error saving completed chapter to Firestore:", err);
@@ -347,6 +378,7 @@ export default function LearningModule() {
         }
       }
     } else {
+      sfx.wrong();
       setQuizSuccessAlert(null);
     }
   };
@@ -433,7 +465,7 @@ export default function LearningModule() {
             <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-black ${
               viewTab === 'codex' ? 'bg-slate-950/40 text-slate-950' : 'bg-slate-800 text-emerald-400'
             }`}>
-              {completedCodexCount}/{viruses.length}
+              {viruses.length > 0 ? `${completedCodexCount}/${viruses.length}` : `${completedVirusIds.size} อ่านแล้ว`}
             </span>
           </button>
         </div>
@@ -484,6 +516,20 @@ export default function LearningModule() {
                     {completedChapterIds.size} <span className="text-slate-500 text-xs font-normal">/ 15 บท</span>
                   </span>
                 </div>
+                {(() => {
+                  const nextChapter = VET_VIROLOGY_15_CHAPTERS.find((c) => !completedChapterIds.has(c.id));
+                  if (!nextChapter) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenChapter(nextChapter, 'synopsis')}
+                      className="w-full py-2 px-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 transition cursor-pointer shadow-md"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span className="truncate">เรียนต่อ {nextChapter.chapterNumber} →</span>
+                    </button>
+                  );
+                })()}
               </div>
             </div>
 
@@ -525,7 +571,7 @@ export default function LearningModule() {
                 </div>
                 <div>
                   <div className="text-[10px] text-slate-400 uppercase">เกณฑ์การผ่าน</div>
-                  <div className="font-bold text-emerald-300 text-sm">$\ge$ 70% (7/10)</div>
+                  <div className="font-bold text-emerald-300 text-sm">≥ 70% (7/10)</div>
                 </div>
               </div>
             </div>
@@ -1364,7 +1410,7 @@ export default function LearningModule() {
               </div>
 
               {/* Modal Body Content */}
-              <div className="p-5 sm:p-7 overflow-y-auto space-y-6 flex-1 custom-scrollbar">
+              <div ref={modalBodyRef} className="p-5 sm:p-7 overflow-y-auto space-y-6 flex-1 custom-scrollbar">
                 
                 {/* ─── TAB 1: SYNOPSIS & SLIDES OUTLINE ─── */}
                 {modalTab === 'synopsis' && (

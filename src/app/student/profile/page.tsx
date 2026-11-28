@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import Link from 'next/link';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card } from '@/components/ui/Card';
 import { motion } from 'framer-motion';
-import { ShieldAlert, Award, Medal, Zap, Star, Target, Crown, Compass, MapPin, Globe2 } from 'lucide-react';
+import { ShieldAlert, Award, Medal, Zap, Star, Target, Crown, Compass, MapPin, Globe2, ArrowLeft } from 'lucide-react';
 import { db } from '@/lib/firebase/config';
-import { collection, query, where, getDocs, doc, getDoc, updateDoc, arrayUnion } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, arrayUnion } from 'firebase/firestore';
 import { CONTINENTS, isExemptStudentTesterEmail, resolveUserContinent, resolveUserYear, yearToContinent } from '@/lib/empireConstants';
 import { StudentCohortYear } from '@/types';
 
@@ -116,17 +117,26 @@ export const ACHIEVEMENTS = [
 export default function ProfilePage() {
   const { appUser } = useAuth();
   const [guildTilesCount, setGuildTilesCount] = useState(0);
+  const [avatarError, setAvatarError] = useState(false);
+  const guildCheckedRef = useRef<string | null>(null);
+
+  const guildId = appUser?.guildId || '';
+  const myUid = appUser?.uid || '';
 
   useEffect(() => {
-    if (!appUser?.guildId) return;
-    getDoc(doc(db, 'guilds', appUser.guildId)).then((gSnap) => {
-      const gData = gSnap.data();
-      const gCount = gData?.totalTiles || 0;
+    if (!guildId || !myUid) return;
+    if (guildCheckedRef.current === guildId) return;
+    guildCheckedRef.current = guildId;
+
+    const cacheKey = `virusgo_profile_guild_${guildId}`;
+    const CACHE_TTL_MS = 5 * 60 * 1000;
+
+    const applyGuildTiles = (gCount: number) => {
       setGuildTilesCount(gCount);
 
       // Auto-award badges for guild members in Profile page
-      const currentBadges = Array.isArray(appUser.badges) ? appUser.badges : [];
-      const personalExplored = Array.isArray(appUser.exploredTiles) ? appUser.exploredTiles.length : 0;
+      const currentBadges = Array.isArray(appUser?.badges) ? appUser.badges : [];
+      const personalExplored = Array.isArray(appUser?.exploredTiles) ? appUser.exploredTiles.length : 0;
       const combinedTotal = Math.max(personalExplored, gCount);
       const newBadges: string[] = [];
 
@@ -134,20 +144,61 @@ export default function ProfilePage() {
       if (combinedTotal >= 1250 && !currentBadges.includes('Master Cartographer')) newBadges.push('Master Cartographer');
       if (combinedTotal >= 2500 && !currentBadges.includes('Grand Conqueror')) newBadges.push('Grand Conqueror');
 
-      if (newBadges.length > 0 && appUser.uid) {
-        updateDoc(doc(db, 'users', appUser.uid), {
+      if (newBadges.length > 0) {
+        updateDoc(doc(db, 'users', myUid), {
           badges: arrayUnion(...newBadges)
         }).catch(console.error);
       }
+    };
+
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { ts: number; totalTiles: number };
+          if (Date.now() - parsed.ts < CACHE_TTL_MS) {
+            applyGuildTiles(Number(parsed.totalTiles || 0));
+            return;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    getDoc(doc(db, 'guilds', guildId)).then((gSnap) => {
+      const gData = gSnap.data();
+      const gCount = Number(gData?.totalTiles || 0);
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), totalTiles: gCount }));
+        } catch {
+          // ignore quota errors
+        }
+      }
+      applyGuildTiles(gCount);
     }).catch(console.error);
-  }, [appUser?.guildId, appUser?.uid, appUser?.badges, appUser?.exploredTiles]);
+  }, [guildId, myUid, appUser]);
 
   if (!appUser) return null;
 
   const currentLevel = appUser.level || 1;
   const currentExp = appUser.exp || 0;
-  const nextLevelExp = currentLevel * 100;
-  const progress = (currentExp / nextLevelExp) * 100;
+  const currentLevelBaseExp = Math.pow(currentLevel - 1, 2) * 40;
+  const nextLevelExp = Math.pow(currentLevel, 2) * 40;
+  const levelExpSpan = Math.max(1, nextLevelExp - currentLevelBaseExp);
+  const progress = Math.min(
+    Math.max(0, ((currentExp - currentLevelBaseExp) / levelExpSpan) * 100),
+    100
+  );
+
+  const completedChaptersCount = Math.min(
+    15,
+    appUser.completedChapters?.length ?? (appUser.completedLessons?.length || 0)
+  );
+  const totalSessions = Number((appUser as any)?.sessionsCount || 0);
+  const empireBiomass = Number((appUser as any)?.pet?.hero?.biomass || 0);
+  const conqueredTiles = Number((appUser as any)?.conqueredTiles || 0);
 
   const container = {
     hidden: { opacity: 0 },
@@ -164,7 +215,17 @@ export default function ProfilePage() {
 
   return (
     <div className="space-y-8 pb-24 px-2 pt-4 max-w-4xl mx-auto">
-      <div className="text-center relative mb-12">
+      <div className="flex items-center justify-between">
+        <Link
+          href="/student"
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white text-xs sm:text-sm font-bold transition"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>กลับแดชบอร์ด</span>
+        </Link>
+      </div>
+
+      <div className="text-center relative mb-10">
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-48 h-48 bg-primary/20 blur-[60px] -z-10" />
         <Medal className="w-16 h-16 text-primary mx-auto mb-4 drop-shadow-[0_0_15px_rgba(59,130,246,0.5)]" />
         <h1 className="text-4xl font-black text-white tracking-widest text-glow uppercase mb-2">
@@ -184,8 +245,13 @@ export default function ProfilePage() {
           <div className="scanlines" />
           <div className="relative z-10 flex flex-col md:flex-row items-center gap-8">
             <div className="w-32 h-32 rounded-2xl bg-gradient-to-br from-primary to-blue-900 flex items-center justify-center border-2 border-primary/50 shadow-[0_0_30px_rgba(59,130,246,0.4)] overflow-hidden shrink-0">
-              {appUser.photoURL ? (
-                <img src={appUser.photoURL} alt={appUser.fullname} className="w-full h-full object-cover" />
+              {appUser.photoURL && !avatarError ? (
+                <img
+                  src={appUser.photoURL}
+                  alt={appUser.fullname}
+                  onError={() => setAvatarError(true)}
+                  className="w-full h-full object-cover"
+                />
               ) : (
                 <ShieldAlert className="w-16 h-16 text-white" />
               )}
@@ -208,13 +274,16 @@ export default function ProfilePage() {
                 })()}
               </div>
               
-              <div className="flex items-center gap-4 mb-2">
+              <div className="flex flex-wrap items-center justify-center md:justify-start gap-3 mb-2">
                 <div className="bg-accent text-slate-900 font-black px-4 py-1 rounded-full text-sm">
                   LEVEL {currentLevel}
                 </div>
-                <div className="text-primary font-bold flex items-center gap-1 font-mono">
-                  {currentExp} / {nextLevelExp} EXP
+                <div className="text-primary font-bold flex items-center gap-1 font-mono text-sm">
+                  {currentExp.toLocaleString()} / {nextLevelExp.toLocaleString()} EXP
                 </div>
+                <span className="text-xs font-mono text-slate-400">
+                  ({Math.round(progress)}%)
+                </span>
               </div>
 
               <div className="w-full bg-slate-900/80 rounded-full h-3 border border-primary/30 relative overflow-hidden">
@@ -222,9 +291,29 @@ export default function ProfilePage() {
                   className="absolute top-0 bottom-0 left-0 bg-gradient-to-r from-primary to-blue-400"
                   initial={{ width: 0 }}
                   animate={{ width: `${progress}%` }}
-                  transition={{ duration: 1.5, ease: "easeOut" }}
+                  transition={{ duration: 1.2, ease: "easeOut" }}
                 />
               </div>
+            </div>
+          </div>
+
+          {/* 4-Stat Quick Operational Summary (0 Extra Reads — from AuthContext) */}
+          <div className="relative z-10 grid grid-cols-2 sm:grid-cols-4 gap-3 mt-6 pt-5 border-t border-slate-800/80 text-center">
+            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              <div className="text-[10px] font-mono text-slate-400 uppercase">บทเรียนที่ผ่าน</div>
+              <div className="text-lg font-black font-mono text-cyan-400">{completedChaptersCount}/15</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              <div className="text-[10px] font-mono text-slate-400 uppercase">ภารกิจสะสม</div>
+              <div className="text-lg font-black font-mono text-purple-400">{totalSessions.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-950/70 border border-emerald-500/20">
+              <div className="text-[10px] font-mono text-slate-400 uppercase">Empire Biomass</div>
+              <div className="text-lg font-black font-mono text-emerald-300">🧬 {empireBiomass.toLocaleString()}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              <div className="text-[10px] font-mono text-slate-400 uppercase">เซกเตอร์ครอบครอง</div>
+              <div className="text-lg font-black font-mono text-amber-300">{conqueredTiles.toLocaleString()}</div>
             </div>
           </div>
 
@@ -276,9 +365,27 @@ export default function ProfilePage() {
         animate="show"
         className="pt-8"
       >
-        <div className="flex items-center gap-3 mb-6">
-          <Award className="w-6 h-6 text-accent" />
-          <h2 className="text-2xl font-black text-white uppercase tracking-widest text-glow-accent">เหรียญตราเกียรติยศ (Achievements)</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+          <div className="flex items-center gap-3">
+            <Award className="w-6 h-6 text-accent" />
+            <h2 className="text-2xl font-black text-white uppercase tracking-widest text-glow-accent">เหรียญตราเกียรติยศ (Achievements)</h2>
+          </div>
+          {(() => {
+            const userBadges = Array.isArray(appUser.badges) ? appUser.badges : [];
+            const personalExplored = Array.isArray(appUser.exploredTiles) ? appUser.exploredTiles.length : 0;
+            const effectiveExploredCount = Math.max(personalExplored, guildTilesCount);
+            const currentExplorePercent = Math.min(100, Math.round((effectiveExploredCount / 2500) * 100));
+            const unlockedTotal = ACHIEVEMENTS.filter((a) =>
+              a.type === 'explore'
+                ? userBadges.includes(a.badgeKey!) || currentExplorePercent >= (a.reqPercent || 0)
+                : currentExp >= (a.reqExp || 0)
+            ).length;
+            return (
+              <span className="text-xs font-mono font-bold text-amber-300 bg-amber-500/15 border border-amber-500/40 px-3 py-1 rounded-full">
+                ปลดล็อคแล้ว {unlockedTotal} / {ACHIEVEMENTS.length} เหรียญ
+              </span>
+            );
+          })()}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

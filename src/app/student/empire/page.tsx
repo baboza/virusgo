@@ -98,6 +98,22 @@ import {
   seedContinentVaultAndOutposts,
 } from '@/lib/empireWorldEngine';
 import { SVGVirus, familyToVirusType } from '@/components/ui/SVGVirus';
+import { CitadelBarracksModal } from '@/components/empire/CitadelBarracksModal';
+import { ScoutQuizModal } from '@/components/empire/ScoutQuizModal';
+import { BuildStructureModal } from '@/components/empire/BuildStructureModal';
+import { EmpireStatsModal } from '@/components/empire/EmpireStatsModal';
+import { EmpireRulesModal } from '@/components/empire/EmpireRulesModal';
+import {
+  ensureViableArmy,
+  computePendingCitadelHarvest,
+  getCurrentHoMMWeekEvent,
+  calculateArmyPower,
+  generateWildDefenderArmy,
+  hasFactionAdvantage,
+  resolveVirusFaction,
+  VIRUS_FACTIONS,
+  getGuildAuraBuffs,
+} from '@/lib/heroArmy';
 
 export * from '@/lib/empireConstants';
 import type { MarchOrder } from '@/components/empire/EmpireCanvas3D';
@@ -163,6 +179,39 @@ export default function StudentEmpirePage() {
   const [showScoutModal, setShowScoutModal] = useState(false);
   const [showBuildModal, setShowBuildModal] = useState(false);
   const [showGuildModal, setShowGuildModal] = useState(false);
+  const [showCitadelModal, setShowCitadelModal] = useState(false);
+
+  const myOwnedTiles = useMemo(
+    () => Object.values(tiles).filter(t => t.ownerUid && t.ownerUid === appUser?.uid),
+    [tiles, appUser?.uid]
+  );
+
+  const activeWeekEvent = useMemo(() => getCurrentHoMMWeekEvent(), []);
+
+  const myGuildCitadelLevel = useMemo(() => {
+    if (!appUser?.guildId) return 0;
+    const g = allGuildsMap[appUser.guildId] || guilds[appUser.guildId];
+    return Number(g?.citadelLevel || 0);
+  }, [appUser?.guildId, allGuildsMap, guilds]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem('virusgo_guild_citadel_lv', String(myGuildCitadelLevel));
+    }
+  }, [myGuildCitadelLevel]);
+
+  const citadelHudSummary = useMemo(() => {
+    const viable = ensureViableArmy(appUser?.pet?.hero, appUser?.pet?.family);
+    const totalUnits = (viable.army.stacks || []).reduce((s, st) => s + (st.count || 0), 0);
+    const biomass = Math.max(0, Number(viable.army.biomass ?? 250));
+    const outposts = myOwnedTiles.filter(t => t.isOutpost || t.type === 'outpost').length;
+    const harvest = computePendingCitadelHarvest(viable.army, myOwnedTiles.length, outposts, myGuildCitadelLevel);
+    return {
+      totalUnits,
+      biomass,
+      hasPendingHarvest: harvest.pendingBiomass >= 10 || harvest.totalPendingUnits > 0,
+    };
+  }, [appUser?.pet?.hero, appUser?.pet?.family, myOwnedTiles, myGuildCitadelLevel]);
 
   // Guild / Alliance Management & Recruitment State
   const [newGuildName, setNewGuildName] = useState('');
@@ -465,6 +514,8 @@ export default function StudentEmpirePage() {
   // ── 2.3 Bio-Radar Minimap 2D Pixel Canvas State & Effect ─────────
   const radarCanvasRef = useRef<HTMLCanvasElement>(null);
   const [showRadarMobile, setShowRadarMobile] = useState(true);
+  const [isRadarExpanded, setIsRadarExpanded] = useState(false);
+  const [radarFilter, setRadarFilter] = useState<'all' | 'outpost' | 'boss' | 'enemy'>('all');
 
   useEffect(() => {
     const canvas = radarCanvasRef.current;
@@ -476,7 +527,7 @@ export default function StudentEmpirePage() {
     ctx.fillStyle = '#030712';
     ctx.fillRect(0, 0, activeMapSize, activeMapSize);
 
-    // Draw explored tiles & landmarks
+    // Draw explored tiles & landmarks with active Bio-Radar filter
     for (let x = 0; x < activeMapSize; x++) {
       for (let y = 0; y < activeMapSize; y++) {
         if (activeContinent === 'pangaea') {
@@ -487,7 +538,7 @@ export default function StudentEmpirePage() {
             continue;
           }
           if (pInfo.terrain === 'bridge') {
-            ctx.fillStyle = '#d97706';
+            ctx.fillStyle = radarFilter === 'all' ? '#d97706' : '#451a03';
             ctx.fillRect(x, y, 1, 1);
           }
         }
@@ -496,19 +547,45 @@ export default function StudentEmpirePage() {
         const tile = tiles[coord];
 
         if (isExplored) {
-          if (tile?.type === 'boss') {
+          const isBossTile = tile?.type === 'boss';
+          const isOutpostTile = Boolean(tile?.isOutpost || tile?.type === 'outpost');
+          const isOwnTile = tile?.ownerUid === appUser?.uid;
+          const isAllyGuildTile = Boolean(appUser?.guildId && tile?.guildId === appUser.guildId);
+          const isEnemyTile = Boolean(tile?.ownerUid && !isOwnTile && !isAllyGuildTile);
+
+          if (radarFilter !== 'all') {
+            if (radarFilter === 'boss' && isBossTile) {
+              ctx.fillStyle = '#ff2a55';
+              ctx.fillRect(x, y, 1, 1);
+            } else if (radarFilter === 'outpost' && isOutpostTile) {
+              ctx.fillStyle = '#10b981';
+              ctx.fillRect(x, y, 1, 1);
+            } else if (radarFilter === 'enemy' && isEnemyTile) {
+              ctx.fillStyle = '#f97316';
+              ctx.fillRect(x, y, 1, 1);
+            } else {
+              ctx.fillStyle = '#0f172a';
+              ctx.fillRect(x, y, 1, 1);
+            }
+            continue;
+          }
+
+          if (isBossTile) {
             ctx.fillStyle = '#ef4444'; // Red for boss
             ctx.fillRect(x, y, 1, 1);
-          } else if (tile?.ownerUid === appUser?.uid) {
+          } else if (tile?.type === 'chest') {
+            ctx.fillStyle = '#facc15'; // Gold for Bio-Treasure Chest
+            ctx.fillRect(x, y, 1, 1);
+          } else if (isOwnTile) {
             ctx.fillStyle = '#06b6d4'; // Cyan for player
             ctx.fillRect(x, y, 1, 1);
-          } else if (appUser?.guildId && tile?.guildId === appUser.guildId) {
+          } else if (isAllyGuildTile) {
             ctx.fillStyle = '#f59e0b'; // Amber for player's guild
             ctx.fillRect(x, y, 1, 1);
           } else if (tile?.guildId && guilds[tile.guildId]?.color) {
             ctx.fillStyle = guilds[tile.guildId].color; // Rival guild
             ctx.fillRect(x, y, 1, 1);
-          } else if (tile?.isOutpost || tile?.type === 'outpost') {
+          } else if (isOutpostTile) {
             ctx.fillStyle = '#10b981'; // Green for outpost
             ctx.fillRect(x, y, 1, 1);
           } else if (isSanctuaryZone(x, y, activeContinent)) {
@@ -540,7 +617,7 @@ export default function StudentEmpirePage() {
       ctx.fillStyle = '#22d3ee';
       ctx.fillRect(sx, sy, 1, 1);
     }
-  }, [tiles, guilds, exploredTiles, appUser, targetFocus, selectedCoord, isGmUser, activeMapSize, activeContinent]);
+  }, [tiles, guilds, exploredTiles, appUser, targetFocus, selectedCoord, isGmUser, activeMapSize, activeContinent, radarFilter]);
 
   // ── 4. Stats Summary & Rankings ───────────────────────────────────
   const stats = useMemo(() => {
@@ -830,10 +907,23 @@ export default function StudentEmpirePage() {
       await updateDoc(doc(db, 'empire_tiles', toTileDocId(activeContinent, targetCoord)), {
         heroStationedUid: appUser.uid,
       });
-      // 3. Update user doc
+      // 3. Update user doc + Plan B: Auto-Fog Sight Radius (3x3 around newly stationed Hero, 0 extra writes!)
       const coordField = activeContinent === 'pangaea' ? 'pet.pangaeaTileCoord' : 'pet.currentTileCoord';
+      const exploredField = activeContinent === 'pangaea' ? 'pangaeaExploredTiles' : 'exploredTiles';
+      const [hx, hy] = targetCoord.split(',').map(Number);
+      const sightCoords: string[] = [];
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const nx = hx + dx;
+          const ny = hy + dy;
+          if (nx >= 0 && nx < activeMapSize && ny >= 0 && ny < activeMapSize) {
+            sightCoords.push(`${nx},${ny}`);
+          }
+        }
+      }
       await updateDoc(doc(db, 'users', appUser.uid), {
         [coordField]: targetCoord,
+        [exploredField]: arrayUnion(...sightCoords),
       });
       // 4. Update localStorage
       if (typeof window !== 'undefined') {
@@ -953,6 +1043,69 @@ export default function StudentEmpirePage() {
     setSelectedCoord(`${tx},${ty}`);
   };
 
+  // ── 8.2 Handler: Bio-Radar 1-Tap Quick Jump (Hero / Nearest Outpost / Nearest Boss / Nearest Chest) ──
+  const handleRadarQuickJump = (kind: 'hero' | 'outpost' | 'boss' | 'chest') => {
+    sfx.click();
+    const refX = targetFocus?.x ?? Math.floor(activeMapSize / 2);
+    const refY = targetFocus?.y ?? Math.floor(activeMapSize / 2);
+
+    if (kind === 'hero') {
+      const target = heroPetCoord || myOwnedTiles[0]?.id;
+      if (target) {
+        const [hx, hy] = target.split(',').map(Number);
+        setTargetFocus({ x: hx, y: hy });
+        setSelectedCoord(target);
+      } else {
+        const c = Math.floor(activeMapSize / 2);
+        setTargetFocus({ x: c, y: c });
+        setSelectedCoord(`${c},${c}`);
+      }
+      return;
+    }
+
+    let bestTile: EmpireTile | null = null;
+    let bestDist = Infinity;
+
+    Object.values(tiles).forEach(t => {
+      const match =
+        kind === 'outpost'
+          ? Boolean((t.isOutpost || t.type === 'outpost') && t.ownerUid !== appUser?.uid)
+          : kind === 'chest'
+            ? t.type === 'chest'
+            : t.type === 'boss';
+      if (!match) return;
+      if (!isGmUser && !exploredTiles.has(t.id)) return;
+      const dist = Math.hypot(t.x - refX, t.y - refY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestTile = t;
+      }
+    });
+
+    if (bestTile) {
+      const found = bestTile as EmpireTile;
+      setTargetFocus({ x: found.x, y: found.y });
+      setSelectedCoord(found.id);
+      setActionSuccessMsg(
+        kind === 'outpost'
+          ? `⚡ ล็อกเป้าฟาร์ม Outpost ใกล้สุดที่พิกัด (${found.x},${found.y})`
+          : kind === 'chest'
+            ? `🎁 พบหีบสมบัติชีวภาพใกล้สุดที่พิกัด (${found.x},${found.y})`
+            : `💀 ล็อกเป้าบอสใกล้สุดที่พิกัด (${found.x},${found.y})`
+      );
+      setTimeout(() => setActionSuccessMsg(null), 3000);
+    } else {
+      setActionSuccessMsg(
+        kind === 'outpost'
+          ? '📡 ยังไม่พบ Outpost ว่างในพื้นที่ที่เปิดหมอก — ส่งโดรนสแกนหมอกเพื่อค้นหา!'
+          : kind === 'chest'
+            ? '📡 ยังไม่พบหีบสมบัติในพื้นที่ที่เปิดหมอก — ส่งโดรนสแกนหมอกเพื่อค้นหา!'
+            : '📡 ยังไม่พบบอสในพื้นที่ที่เปิดหมอก — ส่งโดรนสแกนหมอกเพิ่ม!'
+      );
+      setTimeout(() => setActionSuccessMsg(null), 3500);
+    }
+  };
+
   // ── 9. Handler: Scout Drone Calibration & Quiz (Bio-Radar) ────────
   const handleStartScout = (customCoord?: string) => {
     if (!appUser) return;
@@ -1049,21 +1202,36 @@ export default function StudentEmpirePage() {
     const isCorrect = choiceIndex === scoutQuestion.answer;
     if (isCorrect) {
       sfx.victory();
-      setScoutFeedback('วิเคราะห์ความถี่คลื่นถูกต้อง! โดรนเปิดเผยหมอกในรัศมี 5×5 ช่อง (+25 EXP)');
 
       try {
         const [cx, cy] = selectedCoord.split(',').map(Number);
         const revealedCoords: string[] = [];
+        let foundOutposts = 0;
+        let foundBosses = 0;
+        let foundEnemies = 0;
 
         for (let dx = -2; dx <= 2; dx++) {
           for (let dy = -2; dy <= 2; dy++) {
             const nx = cx + dx;
             const ny = cy + dy;
             if (nx >= 0 && nx < activeMapSize && ny >= 0 && ny < activeMapSize) {
-              revealedCoords.push(`${nx},${ny}`);
+              const coordKey = `${nx},${ny}`;
+              revealedCoords.push(coordKey);
+              const t = tiles[coordKey];
+              if (t?.type === 'boss') foundBosses++;
+              else if (t?.isOutpost || t?.type === 'outpost') foundOutposts++;
+              else if (t?.ownerUid && t.ownerUid !== appUser.uid) foundEnemies++;
             }
           }
         }
+
+        const intelParts = [
+          foundOutposts > 0 ? `⚡ Outpost ${foundOutposts}` : '',
+          foundBosses > 0 ? `💀 Boss ${foundBosses}` : '',
+          foundEnemies > 0 ? `⚔️ ศัตรู ${foundEnemies}` : '',
+        ].filter(Boolean);
+        const intelText = intelParts.length > 0 ? ` | ตรวจพบ: ${intelParts.join(', ')}` : '';
+        setScoutFeedback(`วิเคราะห์ความถี่คลื่นถูกต้อง! เปิดหมอก 5×5 ช่อง (+25 EXP • +35 Biomass)${intelText}`);
 
         const today = getTodayDateString();
         const currentScouts = (appUser.dailyScoutDrones?.date === today ? (Number(appUser.dailyScoutDrones?.count) || 0) : 0) + 1;
@@ -1096,7 +1264,8 @@ export default function StudentEmpirePage() {
             count: currentScouts
           },
           exp: increment(25),
-          score: increment(25)
+          score: increment(25),
+          'pet.hero.biomass': increment(35),
         };
 
         if (newBadges.length > 0) {
@@ -1108,8 +1277,8 @@ export default function StudentEmpirePage() {
         setTimeout(() => {
           setIsScouting(false);
           setShowScoutModal(false);
-          setActionSuccessMsg(`🛸 สแกนหมอกสำเร็จ! ปลดล็อคพื้นที่ 5×5 ช่องรอบ [${selectedCoord}] (+25 EXP)`);
-          setTimeout(() => setActionSuccessMsg(null), 4000);
+          setActionSuccessMsg(`🛸 สแกน Bio-Radar สำเร็จรอบ [${selectedCoord}] (+25 EXP • +35 Biomass)${intelText}`);
+          setTimeout(() => setActionSuccessMsg(null), 5000);
         }, 1800);
       } catch (err) {
         console.error("Scout drone error:", err);
@@ -1125,15 +1294,16 @@ export default function StudentEmpirePage() {
     }
   };
 
-  // ── 10. Handler: Build Defense Structure ──────────────────────────
+  // ── 10. Handler: Build Defense Structure (Plan A: Uses Biomass, 0 EXP burn!) ──
   const handleBuildStructure = async (structId: string) => {
     if (!selectedCoord || !appUser || buildingInProgress || isSpectatorMode) return;
     const struct = DEFENSE_STRUCTURES[structId];
     if (!struct) return;
 
-    const userExp = Number(appUser.exp || 0);
-    if (userExp < struct.costExp) {
-      alert(`⚠️ EXP ไม่เพียงพอ! การก่อสร้าง "${struct.name}" ต้องการ ${struct.costExp} EXP (คุณมี ${userExp} EXP)`);
+    const biomassCost = struct.costExp;
+    const userBiomass = citadelHudSummary.biomass;
+    if (userBiomass < biomassCost) {
+      alert(`⚠️ Biomass ไม่เพียงพอ! การก่อสร้าง "${struct.name}" ต้องการ ${biomassCost} Biomass (คุณมี ${userBiomass} Biomass)`);
       return;
     }
 
@@ -1142,9 +1312,9 @@ export default function StudentEmpirePage() {
       const tileRef = doc(db, 'empire_tiles', toTileDocId(activeContinent, selectedCoord));
       const userRef = doc(db, 'users', appUser.uid);
 
-      // Deduct EXP
+      // Deduct Biomass (never deduct student EXP!)
       await updateDoc(userRef, {
-        exp: increment(-struct.costExp)
+        'pet.hero.biomass': increment(-biomassCost)
       });
 
       // Update tile with structure
@@ -1160,7 +1330,7 @@ export default function StudentEmpirePage() {
 
       sfx.levelUp();
       setShowBuildModal(false);
-      setActionSuccessMsg(`🧱 สถาปนา "${struct.name}" สำเร็จ ณ เซกเตอร์ [${selectedCoord}] (-${struct.costExp} EXP)`);
+      setActionSuccessMsg(`🧱 สถาปนา "${struct.name}" สำเร็จ ณ เซกเตอร์ [${selectedCoord}] (-${biomassCost} Biomass)`);
       setTimeout(() => setActionSuccessMsg(null), 4000);
     } catch (err) {
       console.error("Build structure error:", err);
@@ -1170,7 +1340,7 @@ export default function StudentEmpirePage() {
     }
   };
 
-  // ── 11. Handler: Repair Defense Structure ─────────────────────────
+  // ── 11. Handler: Repair Defense Structure (Plan A: Uses Biomass, 0 EXP burn!) ──
   const handleRepairStructure = async () => {
     if (!selectedCoord || !appUser || !currentTile || repairingInProgress || isSpectatorMode) return;
     if (!currentTile.buildingType) return;
@@ -1184,9 +1354,10 @@ export default function StudentEmpirePage() {
       return;
     }
 
-    const userExp = Number(appUser.exp || 0);
-    if (userExp < struct.repairCostExp) {
-      alert(`⚠️ EXP ไม่เพียงพอ! การซ่อมแซมต้องการ ${struct.repairCostExp} EXP (คุณมี ${userExp} EXP)`);
+    const repairBiomass = struct.repairCostExp;
+    const userBiomass = citadelHudSummary.biomass;
+    if (userBiomass < repairBiomass) {
+      alert(`⚠️ Biomass ไม่เพียงพอ! การซ่อมแซมต้องการ ${repairBiomass} Biomass (คุณมี ${userBiomass} Biomass)`);
       return;
     }
 
@@ -1196,7 +1367,7 @@ export default function StudentEmpirePage() {
       const userRef = doc(db, 'users', appUser.uid);
 
       await updateDoc(userRef, {
-        exp: increment(-struct.repairCostExp)
+        'pet.hero.biomass': increment(-repairBiomass)
       });
 
       await updateDoc(tileRef, {
@@ -1205,13 +1376,46 @@ export default function StudentEmpirePage() {
       });
 
       sfx.victory();
-      setActionSuccessMsg(`🔨 ซ่อมแซม "${struct.name}" จนสมบูรณ์ 100% (-${struct.repairCostExp} EXP)`);
+      setActionSuccessMsg(`🔨 ซ่อมแซม "${struct.name}" จนสมบูรณ์ 100% (-${repairBiomass} Biomass)`);
       setTimeout(() => setActionSuccessMsg(null), 4000);
     } catch (err) {
       console.error("Repair error:", err);
       alert('เกิดข้อผิดพลาดในการซ่อมแซม');
     } finally {
       setRepairingInProgress(false);
+    }
+  };
+
+  // ── 11.5 Plan B: Claim HoMM Treasure Chest Tile (+150 Biomass OR +35 EXP) ──
+  const [claimingChest, setClaimingChest] = useState(false);
+
+  const handleClaimChest = async (rewardChoice: 'biomass' | 'exp') => {
+    if (!selectedCoord || !appUser || !currentTile || currentTile.type !== 'chest' || claimingChest || isSpectatorMode) return;
+    setClaimingChest(true);
+    try {
+      const tileRef = doc(db, 'empire_tiles', toTileDocId(activeContinent, selectedCoord));
+      const userRef = doc(db, 'users', appUser.uid);
+      const userUpdates: Record<string, unknown> =
+        rewardChoice === 'biomass'
+          ? { 'pet.hero.biomass': increment(150), lastPlayedAt: Date.now() }
+          : { exp: increment(35), score: increment(35), lastPlayedAt: Date.now() };
+
+      await Promise.all([
+        updateDoc(userRef, userUpdates),
+        updateDoc(tileRef, { type: 'empty', bonusExp: 0 }),
+      ]);
+
+      sfx.victory();
+      setActionSuccessMsg(
+        rewardChoice === 'biomass'
+          ? `🎁 เปิดหีบสมบัติชีวภาพสำเร็จ! ได้รับ +150 Biomass เข้าปราสาท Citadel`
+          : `🎁 เปิดหีบสมบัติชีวภาพสำเร็จ! ได้รับ +35 EXP`
+      );
+      setTimeout(() => setActionSuccessMsg(null), 4500);
+    } catch (err) {
+      console.error('Claim chest error:', err);
+    } finally {
+      setClaimingChest(false);
     }
   };
 
@@ -1376,7 +1580,7 @@ export default function StudentEmpirePage() {
     }
   };
 
-  // ── 12.3 Handler: Donate EXP to Upgrade Guild Citadel ─────────────
+  // ── 12.3 Handler: Donate Biomass to Upgrade Guild Citadel (Item 2: 0 EXP Burn!) ──
   const [donatingCitadelExp, setDonatingCitadelExp] = useState(false);
 
   const handleDonateCitadelExp = async (amount: number = 25) => {
@@ -1386,16 +1590,16 @@ export default function StudentEmpirePage() {
       alert('กิลด์ของคุณยังไม่มีนครหลวง กรุณาให้หัวหน้ากิลด์สถาปนานครหลวงก่อน');
       return;
     }
-    const userExp = Number(appUser.exp || 0);
-    if (userExp < amount + 20) {
-      alert(`คุณมี EXP ไม่เพียงพอสำหรับการบริจาค (ต้องการขั้นต่ำ ${amount + 20} EXP, คุณมี ${userExp} EXP)`);
+    const userBiomass = citadelHudSummary.biomass;
+    if (userBiomass < amount) {
+      alert(`คุณมี Biomass ไม่เพียงพอสำหรับการบริจาค (ต้องการ ${amount} Biomass, คุณมี ${userBiomass} Biomass)`);
       return;
     }
 
     setDonatingCitadelExp(true);
     try {
       await updateDoc(doc(db, 'users', appUser.uid), {
-        exp: increment(-amount),
+        'pet.hero.biomass': increment(-amount),
       });
 
       const currentLevel = currentG.citadelLevel || 1;
@@ -1412,13 +1616,14 @@ export default function StudentEmpirePage() {
         maxCitadelHp: newLevel * 1000 + 2500,
       });
 
+      const aura = getGuildAuraBuffs(newLevel);
       sfx.levelUp();
       setActionSuccessMsg(
         newLevel > currentLevel
-          ? `🎉 นครหลวงกิลด์เลเวลอัป! ก้าวสู่ระดับ LV.${newLevel} รัศมีคุ้มกันและพลังป้องกันเพิ่มขึ้น!`
-          : `🧪 บริจาค ${amount} EXP พัฒนานครหลวงกิลด์สำเร็จ!`
+          ? `🎉 นครหลวงกิลด์เลเวลอัปสู่ LV.${newLevel}! ปลดล็อก Guild Aura: ${aura.summary}`
+          : `🧬 บริจาค ${amount} Biomass พัฒนานครหลวงกิลด์สำเร็จ! (${aura.summary})`
       );
-      setTimeout(() => setActionSuccessMsg(null), 4000);
+      setTimeout(() => setActionSuccessMsg(null), 5000);
     } catch (err) {
       console.error('Error donating to citadel:', err);
     } finally {
@@ -1891,6 +2096,13 @@ export default function StudentEmpirePage() {
               <span className="text-[9px] sm:text-[10px] font-mono px-1.5 sm:px-2 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-500/40 font-bold uppercase tracking-wider sm:tracking-widest shadow-[0_0_12px_rgba(6,182,212,0.3)]">
                 {activeContinentMeta.emoji} {activeContinentMeta.code}
               </span>
+              <span
+                className="hidden xl:inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35 cursor-help"
+                title={`${activeWeekEvent.titleTh}: ${activeWeekEvent.effectSummary}`}
+              >
+                <span>{activeWeekEvent.icon}</span>
+                <span>{activeWeekEvent.titleTh}</span>
+              </span>
               <span className="text-xs text-slate-400 font-mono hidden lg:inline">
                 {activeContinentMeta.thaiName} • {activeMapSize}×{activeMapSize} ({(activeMapSize * activeMapSize).toLocaleString()} เซกเตอร์)
               </span>
@@ -1936,23 +2148,33 @@ export default function StudentEmpirePage() {
               {dailyAttackInfo.remainingAttacks}/{dailyAttackInfo.limit}
             </span>
           </div>
-
-          {/* Daily Scout Drone Flights */}
-          <button
-            type="button"
-            onClick={() => handleStartScout()}
-            className="px-2.5 py-1 rounded-xl bg-slate-900/90 hover:bg-teal-950/80 border border-slate-700/80 hover:border-teal-500/50 flex items-center gap-1 text-xs font-mono shadow-md backdrop-blur-md cursor-pointer transition-all active:scale-95"
-            title="ภารกิจโดรนสอดแนม (Bio-Radar) - ตอบคำถามไวรัสวิทยาเปิดหมอก 5x5 ช่อง (+25 EXP)"
-          >
-            <Radio className="w-3.5 h-3.5 text-teal-400 animate-pulse" />
-            <span className="text-teal-300 font-bold">
-              โดรน: {dailyScoutInfo.remainingScouts}/{dailyScoutInfo.limit}
-            </span>
-          </button>
         </div>
 
         {/* Right: Actions & Tools (Both Mobile & Desktop) */}
         <div className="flex items-center gap-1 sm:gap-1.5 pointer-events-auto shrink-0">
+          {/* HoMM Citadel & Barracks Button */}
+          {appUser && (
+            <button
+              type="button"
+              onClick={() => {
+                sfx.click();
+                setShowCitadelModal(true);
+              }}
+              className="relative px-2 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-950/90 to-emerald-950/80 hover:from-cyan-900 hover:to-emerald-900 border border-cyan-500/50 text-cyan-200 flex items-center gap-1.5 text-[10px] sm:text-xs font-mono font-bold shadow-md cursor-pointer transition-all hover:scale-105 active:scale-95"
+              title="เปิดปราสาทและกองทัพไวรัส (HoMM Citadel Barracks & Garrison)"
+            >
+              <Building2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="hidden sm:inline">กองทัพ</span>
+              <span className="text-rose-300 font-black">{citadelHudSummary.totalUnits}</span>
+              <span className="hidden md:inline text-emerald-300 text-[10px]">
+                • {citadelHudSummary.biomass} Bio
+              </span>
+              {citadelHudSummary.hasPendingHarvest && (
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping" />
+              )}
+            </button>
+          )}
+
           {/* Pet Status Badge */}
           {appUser?.pet && (
             <Link
@@ -2314,30 +2536,65 @@ export default function StudentEmpirePage() {
           </button>
         </div>
 
-        {/* ── BOTTOM TACTICAL RADAR (BIO-RADAR MINIMAP) ───────────────────────── */}
-        <div className="absolute left-2.5 sm:left-5 bottom-2.5 sm:bottom-4 z-20 pointer-events-auto">
+        {/* ── BOTTOM TACTICAL RADAR (BIO-RADAR MINIMAP v2 — Auto-hides on mobile when Drawer is open) ── */}
+        <div className={`absolute left-2.5 sm:left-5 bottom-2.5 sm:bottom-4 z-20 pointer-events-auto ${selectedCoord ? 'hidden sm:block' : 'block'}`}>
           {showRadarMobile ? (
-            <div className="p-2 sm:p-2.5 rounded-2xl bg-slate-900/95 border border-cyan-500/40 shadow-2xl backdrop-blur-md space-y-1.5">
+            <div className="p-2 sm:p-2.5 rounded-2xl bg-slate-900/95 border border-cyan-500/45 shadow-2xl backdrop-blur-xl space-y-1.5">
+              {/* Radar Header */}
               <div className="flex items-center justify-between gap-2 text-[10px] sm:text-[11px] font-mono text-slate-400">
                 <span className="flex items-center gap-1 font-bold text-cyan-400">
                   <Radio className="w-3 h-3 text-cyan-400 animate-pulse" /> BIO-RADAR
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-slate-500">{activeMapSize}×{activeMapSize}</span>
+                <div className="flex items-center gap-1">
+                  <span className="text-[9px] text-emerald-400 font-bold">{stats.exploredPercent}%</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsRadarExpanded(prev => !prev)}
+                    className="p-1 rounded-md text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                    title={isRadarExpanded ? 'ย่อขนาดเรดาร์' : 'ขยายเรดาร์'}
+                  >
+                    <Maximize2 className="w-3 h-3" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowRadarMobile(false)}
                     className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-                    title="ย่อขนาดเรดาร์"
+                    title="ซ่อนเรดาร์"
                   >
                     <X className="w-3 h-3" />
                   </button>
                 </div>
               </div>
 
+              {/* Layer Filter Pills */}
+              <div className="grid grid-cols-4 gap-1 text-[8px] font-mono">
+                {([
+                  { key: 'all', label: 'ALL' },
+                  { key: 'outpost', label: '⚡ฟาร์ม' },
+                  { key: 'boss', label: '💀บอส' },
+                  { key: 'enemy', label: '⚔️ศัตรู' },
+                ] as const).map(tab => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      setRadarFilter(tab.key);
+                    }}
+                    className={`py-0.5 rounded-md border text-center transition-all cursor-pointer ${
+                      radarFilter === tab.key
+                        ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 font-bold'
+                        : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
               {/* Interactive Real-Time Radar Canvas */}
               <div 
-                className="w-24 h-24 sm:w-32 sm:h-32 bg-slate-950 rounded-xl border border-slate-800 relative overflow-hidden cursor-crosshair shadow-inner touch-none select-none"
+                className={`${isRadarExpanded ? 'w-40 h-40 sm:w-48 sm:h-48' : 'w-28 h-28 sm:w-36 sm:h-36'} bg-slate-950 rounded-xl border border-slate-800 relative overflow-hidden cursor-crosshair shadow-inner touch-none select-none transition-all duration-200`}
                 onPointerDown={(e) => {
                   e.currentTarget.setPointerCapture(e.pointerId);
                   handleRadarInteract(e);
@@ -2357,7 +2614,19 @@ export default function StudentEmpirePage() {
                 />
 
                 {/* Radar Sweep Line Animation */}
-                <div className="absolute inset-0 bg-gradient-to-b from-cyan-500/20 to-transparent animate-pulse pointer-events-none" />
+                <div className="absolute inset-0 bg-gradient-to-b from-cyan-500/15 to-transparent animate-pulse pointer-events-none" />
+
+                {/* Hero Stationed Blip (Gold Diamond) */}
+                {heroPetCoord && (() => {
+                  const [hx, hy] = heroPetCoord.split(',').map(Number);
+                  return (
+                    <div
+                      className="absolute w-2.5 h-2.5 bg-amber-300 border border-slate-950 rotate-45 -translate-x-1/2 -translate-y-1/2 shadow-[0_0_8px_#fbbf24] pointer-events-none z-10"
+                      style={{ left: `${(hx / activeMapSize) * 100}%`, top: `${(hy / activeMapSize) * 100}%` }}
+                      title="ตำแหน่งกองทัพฮีโร่ของคุณ"
+                    />
+                  );
+                })()}
 
                 {/* Radar Blip for Selected Tile */}
                 {selectedCoord && (() => {
@@ -2369,14 +2638,57 @@ export default function StudentEmpirePage() {
                     />
                   );
                 })()}
+
+                {/* Live Coord Overlay */}
+                {selectedCoord && (
+                  <div className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-800 text-[8px] font-mono text-cyan-300 pointer-events-none">
+                    [{selectedCoord}]
+                  </div>
+                )}
               </div>
 
-              {/* Radar Color Key Legend */}
-              <div className="flex items-center justify-between text-[8px] font-mono text-slate-400 pt-0.5 px-0.5 select-none">
-                <span className="flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-cyan-400 inline-block" />คุณ</span>
-                <span className="flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block" />กิลด์</span>
-                <span className="flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-rose-500 inline-block" />บอส</span>
-                <span className="flex items-center gap-1"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />ฟาร์ม</span>
+              {/* 1-Tap Quick Jump & Scout Bar */}
+              <div className="grid grid-cols-5 gap-1 text-[8px] font-mono">
+                <button
+                  type="button"
+                  onClick={() => handleRadarQuickJump('hero')}
+                  className="py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-bold cursor-pointer active:scale-95"
+                  title="วาร์ปกล้องไปยังตำแหน่งฮีโร่"
+                >
+                  👑ฮีโร่
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRadarQuickJump('outpost')}
+                  className="py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer active:scale-95"
+                  title="ล็อกเป้าฟาร์ม Outpost ว่างใกล้สุด"
+                >
+                  ⚡ฟาร์ม
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRadarQuickJump('chest')}
+                  className="py-1 rounded-lg bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-500/40 text-yellow-300 font-bold cursor-pointer active:scale-95"
+                  title="ล็อกเป้าหีบสมบัติชีวภาพใกล้สุด"
+                >
+                  🎁หีบ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRadarQuickJump('boss')}
+                  className="py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold cursor-pointer active:scale-95"
+                  title="ล็อกเป้าบอสใกล้สุด"
+                >
+                  💀บอส
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStartScout()}
+                  className="py-1 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/50 text-teal-200 font-bold cursor-pointer active:scale-95"
+                  title="ส่งโดรนสแกนหมอก 5×5 (+25 EXP • +35 Biomass)"
+                >
+                  🛸สแกน
+                </button>
               </div>
             </div>
           ) : (
@@ -2721,6 +3033,83 @@ export default function StudentEmpirePage() {
                   </button>
                 ) : (
                   <>
+                    {/* Plan B: HoMM Treasure Chest Choice UI */}
+                    {currentTile?.type === 'chest' && (
+                      <div className="p-3 rounded-2xl bg-gradient-to-r from-amber-950/70 to-emerald-950/50 border border-amber-400/50 space-y-2">
+                        <div className="text-xs font-black text-amber-300 text-center">
+                          🎁 พบหีบสมบัติชีวภาพ (Bio-Treasure Chest)! เลือกรางวัล:
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={claimingChest}
+                            onClick={() => handleClaimChest('biomass')}
+                            className="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs cursor-pointer active:scale-95"
+                          >
+                            🧬 +150 Biomass
+                          </button>
+                          <button
+                            type="button"
+                            disabled={claimingChest}
+                            onClick={() => handleClaimChest('exp')}
+                            className="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs cursor-pointer active:scale-95"
+                          >
+                            ⭐ +35 EXP
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Plan A: HoMM Battle Threat Meter & Faction Advantage Preview */}
+                    {!isMyTile && currentTile?.type !== 'chest' && (() => {
+                      const myArmy = ensureViableArmy(appUser?.pet?.hero, appUser?.pet?.family).army;
+                      const myPower = calculateArmyPower(myArmy.stacks);
+                      const defStacks = currentTile?.defenderStacks && currentTile.defenderStacks.length > 0
+                        ? currentTile.defenderStacks
+                        : generateWildDefenderArmy(
+                            currentTile?.type || 'empty',
+                            isCentralVaultZone(Number(selectedCoord.split(',')[0]), Number(selectedCoord.split(',')[1]), activeContinent)
+                          );
+                      const defPower = Math.max(1, calculateArmyPower(defStacks));
+                      const ratio = myPower / defPower;
+                      const canQuickWin =
+                        currentTile?.type !== 'boss' &&
+                        currentTile?.type !== 'player' &&
+                        ratio >= 2.2;
+
+                      const myFaction = myArmy.faction || resolveVirusFaction(appUser?.pet?.family);
+                      const defFaction = resolveVirusFaction(currentTile?.ownerFamily || defStacks[0]?.family);
+                      const iCounterThem = hasFactionAdvantage(myFaction, defFaction);
+                      const theyCounterMe = hasFactionAdvantage(defFaction, myFaction);
+
+                      const threatLabel =
+                        ratio >= 2.2
+                          ? { text: 'ได้เปรียบสูงมาก (Auto-Resolve ได้!)', cls: 'text-emerald-300 bg-emerald-950/60 border-emerald-500/40' }
+                          : ratio >= 1.15
+                            ? { text: 'ได้เปรียบ (โอกาสชนะสูง)', cls: 'text-cyan-300 bg-cyan-950/60 border-cyan-500/40' }
+                            : ratio >= 0.75
+                              ? { text: 'สูสี (ต้องใช้กลยุทธ์และตอบแม่น)', cls: 'text-amber-300 bg-amber-950/60 border-amber-500/40' }
+                              : { text: 'อันตราย! (ศัตรูแกร่งกว่ามาก)', cls: 'text-rose-300 bg-rose-950/60 border-rose-500/40' };
+
+                      return (
+                        <div className={`p-2.5 rounded-xl border text-[10px] font-mono space-y-1 ${threatLabel.cls}`}>
+                          <div className="flex items-center justify-between font-bold">
+                            <span>⚔️ พลังทัพ: {myPower.toLocaleString()} vs {defPower.toLocaleString()}</span>
+                            <span>{canQuickWin ? '⚡ Auto-Win' : `${ratio.toFixed(1)}×`}</span>
+                          </div>
+                          <div className="flex items-center justify-between text-[9px] opacity-90">
+                            <span>{threatLabel.text}</span>
+                            {iCounterThem && (
+                              <span className="text-emerald-300 font-black">🔥 ชนะทาง +20%</span>
+                            )}
+                            {theyCounterMe && (
+                              <span className="text-rose-300 font-black">⚠️ แพ้ทาง {VIRUS_FACTIONS[defFaction].emoji}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* 2. Attack / Infiltrate Button (Enemy, Neutral, Boss, Decayed) */}
                     {!isMyTile && (() => {
                       if (!isGmUser && !isTargetAttackable.canAttack) {
@@ -2895,7 +3284,7 @@ export default function StudentEmpirePage() {
                         className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:from-amber-400 hover:via-amber-300 hover:to-yellow-400 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-amber-950/60 transition-all hover:scale-[1.02] active:scale-98 cursor-pointer"
                       >
                         <Sparkles className="w-4 h-4" />
-                        <span>{donatingCitadelExp ? 'กำลังบริจาค...' : `🧪 บริจาค 25 EXP พัฒนานครหลวง (LV.${currentTileGuild?.citadelLevel || 1})`}</span>
+                        <span>{donatingCitadelExp ? 'กำลังบริจาค...' : `🧬 บริจาค 25 Biomass พัฒนานครหลวง (LV.${currentTileGuild?.citadelLevel || 1})`}</span>
                       </button>
                     )}
 
@@ -2973,356 +3362,44 @@ export default function StudentEmpirePage() {
 
       </div>
 
-      {/* ── MODAL 1: SCOUT DRONE QUIZ MODAL ─────────────────────────────────── */}
-      {showScoutModal && scoutQuestion && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="max-w-xl w-full p-6 sm:p-8 rounded-3xl bg-slate-900 border border-emerald-500/50 shadow-2xl space-y-5 animate-in fade-in zoom-in duration-200">
-            <div className="flex items-center justify-between border-b border-emerald-500/20 pb-3">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold text-sm">
-                <Radio className="w-5 h-5 animate-pulse" />
-                <span>ภารกิจโดรนสอดแนมหมอก (SCOUT DRONE CALIBRATION)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowScoutModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {/* ── MODALS 1–4: MODULARIZED COMPONENTS (Plan C Refactor) ────────────── */}
+      <ScoutQuizModal
+        isOpen={showScoutModal}
+        question={scoutQuestion}
+        scoutChoice={scoutChoice}
+        isScouting={isScouting}
+        scoutFeedback={scoutFeedback}
+        onAnswer={handleAnswerScout}
+        onClose={() => setShowScoutModal(false)}
+      />
 
-            <div>
-              <span className="text-xs font-mono text-slate-400">คำถามจูนคลื่นสัญญาณเรดาร์:</span>
-              <h3 className="text-base sm:text-lg font-black text-white mt-1 leading-relaxed">
-                {scoutQuestion.q}
-              </h3>
-            </div>
+      <BuildStructureModal
+        isOpen={showBuildModal}
+        userBiomass={citadelHudSummary.biomass}
+        buildingInProgress={buildingInProgress}
+        onBuild={handleBuildStructure}
+        onClose={() => setShowBuildModal(false)}
+      />
 
-            <div className="space-y-2.5">
-              {scoutQuestion.options.map((opt: string, idx: number) => {
-                const isSelected = scoutChoice === idx;
-                const isCorrect = idx === scoutQuestion.answer;
+      <EmpireStatsModal
+        isOpen={showStatsModal}
+        activeMapSize={activeMapSize}
+        exploredPercent={stats.exploredPercent}
+        guilds={guilds}
+        topGuilds={stats.topGuilds}
+        tiles={tiles}
+        isGmUser={isGmUser}
+        onJumpToCoord={(x, y) => {
+          setTargetFocus({ x, y });
+          setSelectedCoord(`${x},${y}`);
+        }}
+        onClose={() => setShowStatsModal(false)}
+      />
 
-                let btnStyle = "bg-slate-950/80 hover:bg-slate-800 border-slate-700/80 text-slate-200";
-                if (isScouting && isSelected) {
-                  btnStyle = isCorrect 
-                    ? "bg-emerald-600 text-white border-emerald-400 scale-[1.02]" 
-                    : "bg-rose-600 text-white border-rose-400";
-                }
-
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    disabled={isScouting}
-                    onClick={() => handleAnswerScout(idx)}
-                    className={`w-full p-4 rounded-2xl border text-left text-sm font-semibold transition-all flex items-center justify-between cursor-pointer ${btnStyle}`}
-                  >
-                    <span>{opt}</span>
-                    {isScouting && isSelected && (
-                      isCorrect ? <CheckCircle2 className="w-5 h-5 text-emerald-300" /> : <X className="w-5 h-5 text-rose-300" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {scoutFeedback && (
-              <div className="p-3.5 rounded-2xl bg-slate-950 border border-emerald-500/30 text-xs font-mono text-center text-emerald-300">
-                {scoutFeedback}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ── MODAL 2: BUILD DEFENSE STRUCTURE MODAL ──────────────────────────── */}
-      {showBuildModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="max-w-xl w-full p-6 sm:p-8 rounded-3xl bg-slate-900 border border-cyan-500/50 shadow-2xl space-y-5 animate-in fade-in zoom-in duration-200">
-            <div className="flex items-center justify-between border-b border-cyan-500/20 pb-3">
-              <div className="flex items-center gap-2 text-cyan-400 font-bold text-sm">
-                <Building2 className="w-5 h-5" />
-                <span>สถาปนาป้อมปราการชีวภาพ (BIO-DEFENSE WORKSHOP)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowBuildModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
-              {Object.values(DEFENSE_STRUCTURES).map((struct) => {
-                const canAfford = (appUser?.exp || 0) >= struct.costExp;
-
-                return (
-                  <div
-                    key={struct.id}
-                    className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 hover:border-cyan-500/40 transition-all flex items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xl">{struct.icon}</span>
-                        <h4 className="text-sm font-bold text-white">{struct.name}</h4>
-                      </div>
-                      <p className="text-xs text-slate-400">{struct.desc}</p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-cyan-400">
-                        <span className="text-emerald-400 font-bold">+HP {struct.bonusHp.toLocaleString()}</span>
-                        <span>•</span>
-                        <span className="text-rose-400 font-bold">+ATK {struct.bonusAtk}</span>
-                        <span>•</span>
-                        <span>ค่าสร้าง: {struct.costExp} EXP</span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={!canAfford || buildingInProgress}
-                      onClick={() => handleBuildStructure(struct.id)}
-                      className={`px-4 py-2.5 rounded-xl text-xs font-bold shrink-0 transition-all cursor-pointer ${
-                        canAfford
-                          ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 shadow-md hover:scale-105 active:scale-95'
-                          : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                      }`}
-                    >
-                      {buildingInProgress ? 'กำลังสร้าง...' : 'สร้าง'}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── MODAL 3: EMPIRE STATISTICS & LEADERBOARD MODAL ─────────────────── */}
-      {showStatsModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="max-w-xl w-full p-6 sm:p-8 rounded-3xl bg-slate-900 border border-amber-500/50 shadow-2xl space-y-5 animate-in fade-in zoom-in duration-200">
-            <div className="flex items-center justify-between border-b border-amber-500/20 pb-3">
-              <div className="flex items-center gap-2 text-amber-400 font-bold text-sm">
-                <BarChart3 className="w-5 h-5" />
-                <span>สถิติยุทธการ VIRUS EMPIRE &amp; ทำเนียบเกียรติยศ</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowStatsModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3 text-center">
-              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800">
-                <div className="text-xs text-slate-400 font-mono">เซกเตอร์ทั้งหมด</div>
-                <div className="text-xl font-black text-white font-mono mt-1">
-                  {(activeMapSize * activeMapSize).toLocaleString()}
-                </div>
-              </div>
-              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800">
-                <div className="text-xs text-slate-400 font-mono">สำรวจแล้ว</div>
-                <div className="text-xl font-black text-emerald-400 font-mono mt-1">
-                  {stats.exploredPercent}%
-                </div>
-              </div>
-              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800">
-                <div className="text-xs text-slate-400 font-mono">กิลด์ที่ยึดครอง</div>
-                <div className="text-xl font-black text-amber-400 font-mono mt-1">
-                  {Object.keys(guilds).length} กิลด์
-                </div>
-              </div>
-            </div>
-
-            {/* Top Conquering Guilds */}
-            {stats.topGuilds.length > 0 && (
-              <div className="space-y-2">
-                <h4 className="text-xs font-mono text-slate-400 uppercase tracking-wider">
-                  กิลด์ที่มีอาณาเขตสูงสุด (TOP 5 GUILDS):
-                </h4>
-                <div className="space-y-1.5">
-                  {stats.topGuilds.map((item, idx) => (
-                    <div 
-                      key={item.guild.id}
-                      className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between text-xs font-mono"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-amber-400">#{idx + 1}</span>
-                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: item.guild.color }} />
-                        <span className="text-white font-bold">{item.guild.name}</span>
-                        <span className="text-slate-400 text-[10px]">[{item.guild.tag}]</span>
-                      </div>
-                      <span className="text-amber-300 font-bold">{item.count} ช่อง</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* GM Only: Live Territory Directory by Player & Guild */}
-            {isGmUser && (() => {
-              const playerTerritories: Record<string, { ownerUid: string; ownerName: string; guildName?: string; guildId?: string; ownerFamily?: string; count: number; firstCoord: { x: number; y: number } }> = {};
-              Object.values(tiles).forEach((t) => {
-                if (t.type === 'player' && t.ownerUid) {
-                  if (!playerTerritories[t.ownerUid]) {
-                    playerTerritories[t.ownerUid] = {
-                      ownerUid: t.ownerUid,
-                      ownerName: t.ownerName || 'ไม่ระบุชื่อ',
-                      guildName: t.guildName,
-                      guildId: t.guildId,
-                      ownerFamily: t.ownerFamily,
-                      count: 0,
-                      firstCoord: { x: t.x, y: t.y },
-                    };
-                  }
-                  playerTerritories[t.ownerUid].count++;
-                }
-              });
-
-              const list = Object.values(playerTerritories).sort((a, b) => b.count - a.count);
-
-              return (
-                <div className="bg-slate-950/80 border border-amber-500/40 rounded-2xl p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-mono font-bold text-amber-300">
-                    <span className="flex items-center gap-1.5">
-                      <Eye className="w-4 h-4 text-amber-400" /> ทำเนียบผู้เล่นและอาณาเขต (GM Directory)
-                    </span>
-                    <span className="text-[10px] text-slate-400">{list.length} ผู้เล่นมีดินแดน</span>
-                  </div>
-
-                  <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                    {list.length === 0 ? (
-                      <div className="text-center py-4 text-xs font-mono text-slate-500">
-                        ยังไม่มีผู้เล่นคนใดครอบครองดินแดน
-                      </div>
-                    ) : (
-                      list.map((p) => (
-                        <div
-                          key={p.ownerUid}
-                          className="flex items-center justify-between p-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono"
-                        >
-                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <span 
-                              className="w-3 h-3 rounded-full shrink-0 shadow-sm"
-                              style={{
-                                backgroundColor: p.guildId && guilds[p.guildId]?.color
-                                  ? guilds[p.guildId].color
-                                  : getPlayerUniqueColor(p.ownerUid, false)
-                              }}
-                            />
-                            <div className="min-w-0 truncate">
-                              <span className="font-bold text-white truncate block">{p.ownerName}</span>
-                              <span className="text-[10px] text-slate-400">
-                                {p.guildName ? `[${p.guildName}]` : 'ไม่มีกิลด์'} • {p.ownerFamily || 'ไวรัส'} • {p.count} เซกเตอร์
-                              </span>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowStatsModal(false);
-                              setTargetFocus({ x: p.firstCoord.x, y: p.firstCoord.y });
-                              setSelectedCoord(`${p.firstCoord.x},${p.firstCoord.y}`);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 font-bold text-[11px] transition-all shrink-0 active:scale-95 border border-amber-500/40 cursor-pointer"
-                            title={`วาร์ปไปดูฐานพิกัด [${p.firstCoord.x}, ${p.firstCoord.y}]`}
-                          >
-                            🎯 ส่องฐาน [{p.firstCoord.x},{p.firstCoord.y}]
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              );
-            })()}
-
-            <div className="pt-2 text-center">
-              <Link href="/student/leaderboard">
-                <button
-                  type="button"
-                  onClick={() => sfx.click()}
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-amber-950/50 cursor-pointer"
-                >
-                  <Crown className="w-4 h-4" />
-                  <span>เข้าสู่ตารางอันดับเกียรติยศเต็ม (Full Leaderboard)</span>
-                </button>
-              </Link>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── MODAL 4: RULES & INTEL GUIDE MODAL ─────────────────────────────── */}
-      {showRulesModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="max-w-xl w-full p-6 sm:p-8 rounded-3xl bg-slate-900 border border-cyan-500/50 shadow-2xl space-y-4 animate-in fade-in zoom-in duration-200 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-cyan-500/20 pb-3">
-              <div className="flex items-center gap-2 text-cyan-400 font-bold text-sm">
-                <HelpCircle className="w-5 h-5" />
-                <span>คู่มือยุทธการและกติกา 3D WAR ROOM</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowRulesModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs text-slate-300 leading-relaxed font-mono">
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                <h4 className="font-bold text-cyan-400 flex items-center gap-1.5">
-                  <Shield className="w-4 h-4" /> เขตคุ้มกันมือใหม่ (Sanctuary Rim)
-                </h4>
-                <p>
-                  แถบขอบแผนที่ด้านนอก 4 ช่องรอบทิศ เป็นเขตปลอดภัยสำหรับผู้เล่นใหม่ ปราศจากหมอกและไม่สามารถถูกผู้เล่นอื่นแย่งชิงได้ง่าย
-                </p>
-              </div>
-
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                <h4 className="font-bold text-amber-400 flex items-center gap-1.5">
-                  <Flame className="w-4 h-4" /> ศูนย์กลางชีวะ (Central Core Vault)
-                </h4>
-                <p>
-                  พิกัดใจกลาง [22,22] ถึง [27,27] มีบอสไวรัสระดับสูงเฝ้าอยู่ หากพิชิตได้จะได้รับรางวัลมหาศาลและบัฟพิเศษสำหรับกิลด์
-                </p>
-              </div>
-
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                <h4 className="font-bold text-emerald-400 flex items-center gap-1.5">
-                  <Radio className="w-4 h-4" /> โดรนสอดแนมหมอก (Scout Drone)
-                </h4>
-                <p>
-                  ใช้โควตาโดรนวันละ 5 ครั้ง ตอบคำถามไวรัสวิทยาเพื่อเปิดเผยหมอก 5×5 ช่อง รับ +25 EXP ต่อครั้ง และปลดล็อคเหรียญตรานักสำรวจ
-                </p>
-              </div>
-
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                <h4 className="font-bold text-rose-400 flex items-center gap-1.5">
-                  <Swords className="w-4 h-4" /> สมรภูมิรบและการยึดครอง (Battle &amp; Siege)
-                </h4>
-                <p>
-                  คลิกที่ช่องศัตรู/บอส เพื่อเข้าสู่สนามรบ 3D ด้วยสัตว์เลี้ยงคู่ใจ วันละ 10 ครั้ง การโจมตีสร้างความเสียหายต่อเนื่องแบบ Co-op Rally ร่วมกับเพื่อนในกิลด์
-                </p>
-              </div>
-
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                <h4 className="font-bold text-teal-400 flex items-center gap-1.5">
-                  <Building2 className="w-4 h-4" /> ป้อมปราการชีวภาพ (Defense Structures)
-                </h4>
-                <p>
-                  ใช้แต้ม EXP สถาปนากำแพงชีวภาพ ป้อมแอนติบอดี หรือสถานีฟื้นฟู เพื่อเพิ่ม HP และพลังสะท้อนการโจมตีให้กับดินแดนของตนเอง
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <EmpireRulesModal
+        isOpen={showRulesModal}
+        onClose={() => setShowRulesModal(false)}
+      />
 
       {/* ── MODAL 5: GUILD ALLIANCE & RECRUITMENT MODAL ───────────────────── */}
       {showGuildModal && (
@@ -3488,12 +3565,13 @@ export default function StudentEmpirePage() {
                               </span>
                               <button
                                 type="button"
-                                disabled={donatingCitadelExp || (currentG.citadelLevel || 1) >= 5 || (appUser.exp || 0) < 45}
+                                disabled={donatingCitadelExp || (currentG.citadelLevel || 1) >= 5 || citadelHudSummary.biomass < 25}
                                 onClick={() => handleDonateCitadelExp(25)}
                                 className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs font-mono transition-all disabled:opacity-40 active:scale-95 shadow-[0_0_10px_rgba(245,158,11,0.4)] flex items-center gap-1.5 cursor-pointer"
+                                title={getGuildAuraBuffs(currentG.citadelLevel || 1).summary}
                               >
                                 <Sparkles className="w-3.5 h-3.5 text-slate-950" />
-                                <span>{donatingCitadelExp ? 'กำลังบริจาค...' : 'บริจาค 25 EXP'}</span>
+                                <span>{donatingCitadelExp ? 'กำลังบริจาค...' : 'บริจาค 25 Bio'}</span>
                               </button>
                             </div>
                           </div>
@@ -3834,6 +3912,22 @@ export default function StudentEmpirePage() {
 
           </div>
         </div>
+      )}
+
+      {/* ── MODAL 6: HOMM CITADEL BARRACKS & GARRISON MANAGER ─────────────── */}
+      {appUser && (
+        <CitadelBarracksModal
+          isOpen={showCitadelModal}
+          onClose={() => setShowCitadelModal(false)}
+          appUser={appUser}
+          activeContinent={activeContinent}
+          myOwnedTiles={myOwnedTiles}
+          guildCitadelLevel={myGuildCitadelLevel}
+          onActionSuccess={(msg) => {
+            setActionSuccessMsg(msg);
+            setTimeout(() => setActionSuccessMsg(null), 5000);
+          }}
+        />
       )}
 
     </div>

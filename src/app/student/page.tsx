@@ -122,26 +122,62 @@ const ACHIEVEMENTS = [
 export default function PlayerHub() {
   const { appUser } = useAuth();
   const [history, setHistory] = useState<any[]>([]);
+  const [avatarError, setAvatarError] = useState(false);
 
+  const myUid = appUser?.uid || '';
+  const sessionsCount = Number((appUser as any)?.sessionsCount || 0);
+
+  // Quota-Conserving Cached History Fetch (0 Firestore Reads unless sessionsCount changed or 5m TTL expired!)
   useEffect(() => {
-    if (appUser) {
-      const fetchHistory = async () => {
-        try {
-          const q = query(
-            collection(db, 'users', appUser.uid, 'history'),
-            orderBy('playedAt', 'desc'),
-            limit(15)
-          );
-          const snap = await getDocs(q);
-          const data = snap.docs.map(doc => doc.data());
-          setHistory(data);
-        } catch (e) {
-          console.error("Error fetching history", e);
+    if (!myUid) return;
+    const cacheKey = `virusgo_student_history_${myUid}`;
+    const CACHE_TTL_MS = 5 * 60 * 1000;
+
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem(cacheKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { sessionsCount: number; ts: number; data: any[] };
+          if (
+            parsed.sessionsCount === sessionsCount &&
+            Date.now() - parsed.ts < CACHE_TTL_MS &&
+            Array.isArray(parsed.data)
+          ) {
+            setHistory(parsed.data);
+            return;
+          }
         }
-      };
-      fetchHistory();
+      } catch {
+        // ignore storage errors
+      }
     }
-  }, [appUser]);
+
+    const fetchHistory = async () => {
+      try {
+        const q = query(
+          collection(db, 'users', myUid, 'history'),
+          orderBy('playedAt', 'desc'),
+          limit(8)
+        );
+        const snap = await getDocs(q);
+        const data = snap.docs.map(doc => doc.data());
+        setHistory(data);
+        if (typeof window !== 'undefined') {
+          try {
+            sessionStorage.setItem(
+              cacheKey,
+              JSON.stringify({ sessionsCount, ts: Date.now(), data })
+            );
+          } catch {
+            // ignore quota exceeded
+          }
+        }
+      } catch (e) {
+        console.error("Error fetching history", e);
+      }
+    };
+    fetchHistory();
+  }, [myUid, sessionsCount]);
 
   if (!appUser) return null;
 
@@ -163,6 +199,8 @@ export default function PlayerHub() {
   // Stats
   const hasPlayedBoss = history.some(h => h.gameId === 'boss-battle' || h.gameId === 'virus-battle');
   const uniqueGamesPlayed = new Set(history.map(h => h.gameId)).size;
+  const totalSessions = Math.max(sessionsCount, history.length);
+  const empireBiomass = Number((appUser as any)?.pet?.hero?.biomass || 0);
   const completedLessonsCount = Math.min(15, appUser.completedChapters?.length ?? (appUser.completedLessons?.length || 0));
   const isEmpireUnlocked = currentExp >= 1000;
   const isPetUnlocked = currentExp >= 1000;
@@ -202,8 +240,8 @@ export default function PlayerHub() {
                 <div 
                   className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl bg-gradient-to-br from-primary via-blue-900 to-slate-900 flex items-center justify-center border-2 border-primary/60 shadow-[0_0_25px_rgba(59,130,246,0.5)] overflow-hidden"
                 >
-                  {appUser.photoURL
-                    ? <img src={appUser.photoURL} alt={appUser.fullname} className="w-full h-full object-cover" />
+                  {appUser.photoURL && !avatarError
+                    ? <img src={appUser.photoURL} alt={appUser.fullname} onError={() => setAvatarError(true)} className="w-full h-full object-cover" />
                     : <ShieldAlert className="w-12 h-12 text-blue-300" />
                   }
                 </div>
@@ -309,16 +347,16 @@ export default function PlayerHub() {
             </div>
             <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/70 text-center">
               <div className="text-slate-400 text-[10px] font-mono uppercase tracking-wider mb-0.5">ภารกิจที่เล่นแล้ว</div>
-              <div className="text-xl font-black text-purple-400 font-mono">{history.length} <span className="text-xs text-slate-500">ครั้ง</span></div>
+              <div className="text-xl font-black text-purple-400 font-mono">{totalSessions.toLocaleString()} <span className="text-xs text-slate-500">ครั้ง</span></div>
             </div>
             <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/70 text-center">
               <div className="text-slate-400 text-[10px] font-mono uppercase tracking-wider mb-0.5">โหมดเกมที่ทดสอบ</div>
-              <div className="text-xl font-black text-emerald-400 font-mono">{uniqueGamesPlayed} / 7 <span className="text-xs text-slate-500">โหมด</span></div>
+              <div className="text-xl font-black text-emerald-400 font-mono">{uniqueGamesPlayed} / 10 <span className="text-xs text-slate-500">โหมด</span></div>
             </div>
-            <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/70 text-center">
-              <div className="text-slate-400 text-[10px] font-mono uppercase tracking-wider mb-0.5">สถานะอาณาจักร</div>
-              <div className="text-xl font-black text-amber-400 font-mono">
-                {isEmpireUnlocked ? 'Active' : 'Locked (1,000 EXP)'}
+            <div className="bg-slate-900/60 p-3 rounded-xl border border-emerald-500/20 text-center">
+              <div className="text-slate-400 text-[10px] font-mono uppercase tracking-wider mb-0.5">Empire Biomass</div>
+              <div className="text-xl font-black text-emerald-300 font-mono">
+                🧬 {empireBiomass.toLocaleString()}
               </div>
             </div>
           </div>
@@ -411,7 +449,7 @@ export default function PlayerHub() {
                       <Crosshair className="w-6 h-6" />
                     </div>
                     <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                      7 มินิเกม
+                      10 โหมดเกม
                     </span>
                   </div>
 
@@ -419,7 +457,7 @@ export default function PlayerHub() {
                     Game Simulation
                   </h3>
                   <p className="text-slate-400 text-xs mt-1 leading-relaxed">
-                    วินิจฉัยเคสคลินิก, นักสืบแล็บ, ควบคุมโรคระบาดฟาร์ม, จับคู่คุณสมบัติ, สปีดควิซ 60s, ปะทะบอส และแข่งสดในห้องเรียน
+                    เคสคลินิก, นักสืบแล็บ, ควบคุมโรคระบาด, ป้อมภูมิคุ้มกัน TD, ปะทะบอส, ดวล 1v1, แข่งสดทั้งห้อง และศึก 4 ตระกูล
                   </p>
                 </div>
 
@@ -607,20 +645,38 @@ export default function PlayerHub() {
           </Link>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {[
             {
-              title: "Outbreak Sim",
-              subtitle: "10 เคสระบาดวิทยาฟาร์ม",
-              href: "/student/play/outbreak",
+              title: "4-Faction War",
+              subtitle: "ศึกชิงพื้นที่ 4 ตระกูลสด",
+              href: "/student/play/faction-war",
               color: "text-emerald-400",
-              border: "border-emerald-500/30 hover:border-emerald-400",
-              bg: "bg-emerald-500/10",
+              border: "border-emerald-500/40 hover:border-emerald-400",
+              bg: "bg-emerald-500/15",
+              icon: Users
+            },
+            {
+              title: "Bio-Defense TD",
+              subtitle: "ป้อมปราการ 10 Waves",
+              href: "/student/play/bio-defense",
+              color: "text-teal-400",
+              border: "border-teal-500/30 hover:border-teal-400",
+              bg: "bg-teal-500/10",
+              icon: Shield
+            },
+            {
+              title: "Outbreak Sim",
+              subtitle: "เคสระบาดวิทยาฟาร์ม",
+              href: "/student/play/outbreak",
+              color: "text-cyan-400",
+              border: "border-cyan-500/30 hover:border-cyan-400",
+              bg: "bg-cyan-500/10",
               icon: Map
             },
             {
               title: "Lab Detective",
-              subtitle: "40 เคสชันสูตรห้องแล็บ",
+              subtitle: "เคสชันสูตรห้องแล็บ",
               href: "/student/play/lab-detective",
               color: "text-purple-400",
               border: "border-purple-500/30 hover:border-purple-400",

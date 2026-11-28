@@ -1387,6 +1387,10 @@ function HexInstancedBoard({
           tempColor.set('#059669');
           elevation = 0.09;
           scaleY = 1.2;
+        } else if (tile?.type === 'chest') {
+          tempColor.set('#eab308');
+          elevation = 0.11;
+          scaleY = 1.4;
         } else if (pangaeaInfo?.terrain === 'bridge') {
           // Golden Strategic Bio-Isthmus Land Bridge
           tempColor.set('#92400e');
@@ -1694,18 +1698,23 @@ export default function EmpireCanvas3D({
   const landmarks = useMemo(() => {
     const bossGroups: { x: number; y: number; count: number }[] = [];
     const citadelGroups: Record<string, { tiles: { x: number; y: number }[]; color: string; name?: string }> = {};
-    const structures: { 
-      id: string; 
-      x: number; 
-      y: number; 
+    const structures: {
+      id: string;
+      x: number;
+      y: number;
       buildingType: 'bio_wall' | 'spike_wall' | 'sentry_tower' | 'regen_depot';
       guildColor: string;
       isMine: boolean;
     }[] = [];
+    const chests: { id: string; x: number; y: number }[] = [];
 
     Object.values(tiles).forEach((t) => {
       const coord = `${t.x},${t.y}`;
       if (!isGmUser && !exploredTiles.has(coord)) return;
+
+      if (t.type === 'chest') {
+        chests.push({ id: coord, x: t.x, y: t.y });
+      }
 
       if (t.type === 'boss') {
         const existing = bossGroups.find((g) => Math.hypot(g.x / g.count - t.x, g.y / g.count - t.y) <= 2.5);
@@ -1759,7 +1768,7 @@ export default function EmpireCanvas3D({
       };
     });
 
-    return { bosses, citadels, structures };
+    return { bosses, citadels, structures, chests };
   }, [tiles, guilds, exploredTiles, isGmUser, myUid]);
 
   // Approach 2: Compute exactly 1 HQ Base Landmark per Student (Prioritize isCapital or fortified outpost)
@@ -1911,6 +1920,23 @@ export default function EmpireCanvas3D({
           isGmUser={isGmUser}
           mapSize={mapSize}
         />
+
+        {/* 2.5 Golden 3D Bio-Treasure Chests (Item 1) */}
+        {landmarks.chests.map((c) => {
+          const { worldX, worldZ } = getHexWorldPos(c.x, c.y, 0.34, mapSize);
+          return (
+            <group key={`chest-${c.id}`} position={[worldX, 0.34, worldZ]}>
+              <mesh castShadow>
+                <boxGeometry args={[0.38, 0.26, 0.28]} />
+                <meshStandardMaterial color="#f59e0b" emissive="#d97706" emissiveIntensity={0.65} metalness={0.6} roughness={0.25} />
+              </mesh>
+              <mesh position={[0, 0.16, 0]}>
+                <boxGeometry args={[0.40, 0.08, 0.30]} />
+                <meshStandardMaterial color="#fde047" emissive="#facc15" emissiveIntensity={0.8} metalness={0.8} roughness={0.2} />
+              </mesh>
+            </group>
+          );
+        })}
 
         {/* Pangaea Civilization Continental Landmark Banners */}
         {continentId === 'pangaea' && (

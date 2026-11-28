@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
   Swords, ArrowLeft, Loader2, Trophy, Clock, Copy, Check, 
-  ShieldAlert, Sparkles, User, Box, Play, AlertCircle
+  ShieldAlert, Sparkles, User, Box, Play, AlertCircle, CheckCircle2, XCircle
 } from 'lucide-react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
@@ -25,7 +25,7 @@ import {
 import { SVGVirus, familyToVirusType } from '@/components/ui/SVGVirus';
 import { ALL_15_CHAPTER_QUESTIONS } from '@/data/veterinaryVirologyContent';
 import { getEffectivePetStats } from '@/lib/petBalance';
-import { awardDailyCappedExp, getDailyExpInfo, DailyExpInfo } from '@/lib/dailyExpCap';
+import { awardDailyCappedExp, DAILY_EXP_CAPS, getTodayDateString } from '@/lib/dailyExpCap';
 
 const VirusViewer3D = dynamic(() => import('@/components/ui/VirusViewer3D'), {
   ssr: false,
@@ -36,10 +36,16 @@ const DEFAULT_QUESTIONS = ALL_15_CHAPTER_QUESTIONS.map(q => ({
   q: q.q,
   opts: q.choices,
   ans: q.choices.indexOf(q.answer) !== -1 ? q.choices.indexOf(q.answer) : 0,
+  explanation: q.explanation || '',
 }));
 
 function shuffle<T>(arr: T[]): T[] {
-  return [...arr].sort(() => Math.random() - 0.5);
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
 }
 
 const generateRoomCode = () => Math.random().toString(36).substring(2, 8).toUpperCase();
@@ -69,9 +75,11 @@ interface RoomData {
   status: 'waiting' | 'in_game' | 'finished';
   currentQuestionIndex: number;
   totalQuestions: number;
-  questions: { q: string; opts: string[]; ans: number }[];
+  questions: { q: string; opts: string[]; ans: number; explanation?: string }[];
   players: Record<string, PlayerState>;
   winnerUid?: string | null;
+  winnerPlayerId?: string | null;
+  isDraw?: boolean;
   roundStartTime?: number;
   createdAt: any;
 }
@@ -106,17 +114,42 @@ export default function PvpDuel() {
 
   // In-Game States
   const [selectedChoice, setSelectedChoice] = useState<number | null>(null);
+  const [myAnswersLog, setMyAnswersLog] = useState<Record<number, number>>({});
   const [timeLeft, setTimeLeft] = useState(15);
   const [showDmgEffect, setShowDmgEffect] = useState<{ target: string; amount: number; isCrit: boolean } | null>(null);
   const rewardClaimedRef = useRef(false);
-  const [dailyInfo, setDailyInfo] = useState<DailyExpInfo | null>(null);
+  const advancingRoundRef = useRef<number>(-1);
   const [awardedExpState, setAwardedExpState] = useState<number | null>(null);
 
-  useEffect(() => {
-    if (myUid) {
-      getDailyExpInfo(myUid, 'pvp').then(setDailyInfo).catch(console.error);
+  // Zero-Read Daily EXP Cap (computed directly from AuthContext!)
+  const capLimit = DAILY_EXP_CAPS['pvp'] || 150;
+  const todayStr = getTodayDateString();
+  const initialEarnedToday = useMemo(() => {
+    const rec = (appUser as any)?.dailyGameExp;
+    if (rec && rec.date === todayStr) {
+      return Number(rec['pvp']) || 0;
     }
-  }, [myUid]);
+    return 0;
+  }, [appUser, todayStr]);
+  const [earnedTodayState, setEarnedTodayState] = useState<number | null>(null);
+  const earnedToday = earnedTodayState !== null ? earnedTodayState : initialEarnedToday;
+  const isCapped = earnedToday >= capLimit;
+
+  // Local PvP Win/Loss/Draw Tracker (0 Firestore reads/writes)
+  const [pvpRecord, setPvpRecord] = useState<{ wins: number; losses: number; draws: number }>({
+    wins: 0,
+    losses: 0,
+    draws: 0,
+  });
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('virusgo_pvp_record');
+      if (saved) setPvpRecord(JSON.parse(saved));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   // Calculate my pet combat stats with Hard Cap & Balance System (Approach 1)
   const pet = appUser?.pet;
@@ -154,29 +187,11 @@ export default function PvpDuel() {
     return () => unsub();
   }, [roomCode, myUid, myPlayerKey]);
 
-  // 2. Round Timer & Next Round Transition (Host Driver)
-  useEffect(() => {
-    if (!roomData || roomData.status !== 'in_game') return;
+  // Host moves to next round or finishes match (guarded against double-fire)
+  const handleNextRoundOrEnd = useCallback(async (currentRoom: RoomData) => {
+    if (advancingRoundRef.current === currentRoom.currentQuestionIndex) return;
+    advancingRoundRef.current = currentRoom.currentQuestionIndex;
 
-    const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          // Time's up for this round
-          if (roomData.hostUid === myUid) {
-            handleNextRoundOrEnd(roomData);
-          }
-          return 15;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomData?.status, roomData?.currentQuestionIndex, roomData?.hostUid, myUid]);
-
-  // Host moves to next round or finishes match
-  const handleNextRoundOrEnd = async (currentRoom: RoomData) => {
     const nextQ = currentRoom.currentQuestionIndex + 1;
     const playerEntries = Object.values(currentRoom.players);
 
@@ -184,28 +199,90 @@ export default function PvpDuel() {
     const hasDeadPlayer = playerEntries.some((p) => p.hp <= 0);
     const isFinished = nextQ >= currentRoom.totalQuestions || hasDeadPlayer;
 
-    if (isFinished) {
-      // Determine winner
-      let winner = playerEntries[0];
-      if (playerEntries.length === 2) {
-        const [p1, p2] = playerEntries;
-        if (p1.hp <= 0 && p2.hp > 0) winner = p2;
-        else if (p2.hp <= 0 && p1.hp > 0) winner = p1;
-        else if (p1.score > p2.score) winner = p1;
-        else if (p2.score > p1.score) winner = p2;
-      }
+    try {
+      if (isFinished) {
+        let winner: PlayerState | null = null;
+        let isDraw = false;
 
-      await updateDoc(doc(db, 'pvp_rooms', currentRoom.roomCode), {
-        status: 'finished',
-        winnerUid: winner ? winner.uid : null,
-      });
-    } else {
-      await updateDoc(doc(db, 'pvp_rooms', currentRoom.roomCode), {
-        currentQuestionIndex: nextQ,
-      });
-      setTimeLeft(15);
+        if (playerEntries.length === 2) {
+          const [p1, p2] = playerEntries;
+          if (p1.hp <= 0 && p2.hp > 0) winner = p2;
+          else if (p2.hp <= 0 && p1.hp > 0) winner = p1;
+          else if (p1.score > p2.score) winner = p1;
+          else if (p2.score > p1.score) winner = p2;
+          else if (p1.hp > p2.hp) winner = p1;
+          else if (p2.hp > p1.hp) winner = p2;
+          else isDraw = true;
+        } else if (playerEntries.length === 1) {
+          winner = playerEntries[0];
+        }
+
+        await updateDoc(doc(db, 'pvp_rooms', currentRoom.roomCode), {
+          status: 'finished',
+          winnerUid: winner ? winner.uid : null,
+          winnerPlayerId: winner ? (winner.id || winner.uid) : null,
+          isDraw,
+        });
+      } else {
+        await updateDoc(doc(db, 'pvp_rooms', currentRoom.roomCode), {
+          currentQuestionIndex: nextQ,
+          roundStartTime: Date.now(),
+        });
+      }
+    } catch (err) {
+      console.error('Failed to advance PvP round:', err);
+      advancingRoundRef.current = -1;
     }
-  };
+  }, []);
+
+  // 2A. Reset 15s Timer for BOTH Host & Challenger whenever the question changes
+  useEffect(() => {
+    if (roomData?.status === 'in_game') {
+      setTimeLeft(15);
+      if (advancingRoundRef.current < roomData.currentQuestionIndex) {
+        // ready for this round
+      }
+    }
+  }, [roomData?.status, roomData?.currentQuestionIndex]);
+
+  // 2B. Pure 1-Second Countdown Interval (never calls Firestore inside setState!)
+  useEffect(() => {
+    if (!roomData || roomData.status !== 'in_game') return;
+
+    const timer = setInterval(() => {
+      setTimeLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [roomData?.status, roomData?.currentQuestionIndex]);
+
+  // 2C. Host Timeout Driver (fires cleanly when timeLeft hits 0)
+  useEffect(() => {
+    if (!roomData || roomData.status !== 'in_game') return;
+    const amIHost = isHostMode || roomData.hostPlayerId === myPlayerKey || roomData.hostUid === myUid;
+    if (amIHost && timeLeft === 0) {
+      handleNextRoundOrEnd(roomData);
+    }
+  }, [timeLeft, roomData, isHostMode, myPlayerKey, myUid, handleNextRoundOrEnd]);
+
+  // 2D. Zero-Read Host Watcher (uses existing onSnapshot — advances 1s after BOTH answer!)
+  useEffect(() => {
+    if (!roomData || roomData.status !== 'in_game') return;
+    const amIHost = isHostMode || roomData.hostPlayerId === myPlayerKey || roomData.hostUid === myUid;
+    if (!amIHost) return;
+
+    const playersArr = Object.values(roomData.players || {});
+    if (playersArr.length < 2) return;
+
+    const allAnswered = playersArr.every((p) => p.answeredQuestion === roomData.currentQuestionIndex);
+    if (!allAnswered) return;
+
+    const advanceTimer = setTimeout(() => {
+      handleNextRoundOrEnd(roomData);
+    }, 1000);
+
+    return () => clearTimeout(advanceTimer);
+  }, [roomData, isHostMode, myPlayerKey, myUid, handleNextRoundOrEnd]);
 
   // 3. Create Room Action
   const handleCreateRoom = async () => {
@@ -371,12 +448,13 @@ export default function PvpDuel() {
     }
   };
 
-  // 6. Handle Answer Choice
+  // 6. Handle Answer Choice (Zero extra getDoc reads — onSnapshot Host Watcher handles round transition!)
   const handleSelectChoice = async (idx: number) => {
     if (!roomData || roomData.status !== 'in_game' || selectedChoice !== null) return;
     setSelectedChoice(idx);
 
     const qIdx = roomData.currentQuestionIndex;
+    setMyAnswersLog((prev) => ({ ...prev, [qIdx]: idx }));
     const currentQ = roomData.questions[qIdx];
     const isCorrect = idx === currentQ.ans;
 
@@ -417,41 +495,51 @@ export default function PvpDuel() {
         [`players.${myKey}.selectedAns`]: idx,
       });
     }
-
-    // If both players have answered, host immediately triggers next round
-    setTimeout(async () => {
-      const snap = await getDoc(doc(db, 'pvp_rooms', roomData.roomCode));
-      if (snap.exists()) {
-        const freshData = snap.data() as RoomData;
-        const allAnswered = Object.values(freshData.players).every((p) => p.answeredQuestion === qIdx);
-        if (allAnswered && isHost && freshData.status === 'in_game') {
-          handleNextRoundOrEnd(freshData);
-        }
-      }
-    }, 1000);
   };
 
-  // 7. Reward Distribution on Finish
+  const myKeyResolved = myPlayerState?.id || myPlayerKey;
+  const isDrawMatch = !!roomData?.isDraw;
+  const isWinnerMatch = !isDrawMatch && (
+    roomData?.winnerPlayerId
+      ? roomData.winnerPlayerId === myKeyResolved
+      : roomData?.winnerUid === myUid
+  );
+
+  // 7. Reward Distribution on Finish (0 extra getDailyExpInfo reads!)
   useEffect(() => {
     if (!roomData || roomData.status !== 'finished' || rewardClaimedRef.current) return;
     rewardClaimedRef.current = true;
 
-    const isWinner = roomData.winnerUid === myUid;
-    const expBonus = isWinner ? 50 : 15;
+    const expBonus = isDrawMatch ? 30 : isWinnerMatch ? 50 : 15;
+    const scoreAward = isDrawMatch ? 60 : isWinnerMatch ? 100 : 30;
 
-    // Use awardDailyCappedExp to enforce daily cap for PVP
+    // Persist local W/L/D record (0 Firestore ops)
+    setPvpRecord((prev) => {
+      const next = {
+        wins: prev.wins + (isWinnerMatch ? 1 : 0),
+        losses: prev.losses + (!isWinnerMatch && !isDrawMatch ? 1 : 0),
+        draws: prev.draws + (isDrawMatch ? 1 : 0),
+      };
+      try {
+        localStorage.setItem('virusgo_pvp_record', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+
     const processRewards = async () => {
+      if (!myUid) return;
       try {
         const res = await awardDailyCappedExp(
           myUid,
           'pvp',
           '1v1 Virus Duel (PvP)',
-          isWinner ? 100 : 30,
+          scoreAward,
           expBonus
         );
         setAwardedExpState(res.awardedExp);
-        const freshDaily = await getDailyExpInfo(myUid, 'pvp');
-        setDailyInfo(freshDaily);
+        setEarnedTodayState((prev) => (prev !== null ? prev : initialEarnedToday) + res.awardedExp);
       } catch (err) {
         console.error('Failed to award capped EXP for PvP:', err);
       }
@@ -459,9 +547,10 @@ export default function PvpDuel() {
 
     processRewards();
 
-    if (isWinner) sfx.levelUp();
+    if (isWinnerMatch) sfx.levelUp();
+    else if (isDrawMatch) sfx.correct();
     else sfx.wrong();
-  }, [roomData?.status, roomData?.winnerUid, myUid]);
+  }, [roomData?.status, isWinnerMatch, isDrawMatch, myUid, initialEarnedToday]);
 
   // Copy Room Code Helper
   const copyRoomCode = () => {
@@ -480,11 +569,24 @@ export default function PvpDuel() {
             <ArrowLeft className="w-4 h-4 mr-2" /> กลับหน้ารวมด่าน
           </Button>
         </Link>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          <div className="px-2.5 py-1.5 rounded-xl bg-slate-950/70 border border-slate-800 text-xs font-mono flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            <span className={isCapped ? 'text-emerald-400 font-bold' : 'text-white font-bold'}>
+              {earnedToday}/{capLimit} EXP
+            </span>
+          </div>
+          {(pvpRecord.wins + pvpRecord.losses + pvpRecord.draws) > 0 && (
+            <div className="hidden sm:flex px-2.5 py-1.5 rounded-xl bg-slate-950/70 border border-slate-800 text-[11px] font-mono text-slate-300 gap-1.5">
+              <span className="text-emerald-400 font-bold">{pvpRecord.wins}W</span>
+              <span className="text-rose-400 font-bold">{pvpRecord.losses}L</span>
+              {pvpRecord.draws > 0 && <span className="text-amber-300 font-bold">{pvpRecord.draws}D</span>}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setIs3DMode(!is3DMode)}
-            className="text-xs font-mono tracking-wider px-3 py-1.5 rounded-xl border border-rose-500/40 bg-slate-950/60 text-rose-300 hover:text-white transition-all flex items-center gap-1.5 shadow-sm"
+            className="text-xs font-mono tracking-wider px-3 py-1.5 rounded-xl border border-rose-500/40 bg-slate-950/60 text-rose-300 hover:text-white transition-all flex items-center gap-1.5 shadow-sm cursor-pointer"
           >
             <Box className="w-3.5 h-3.5 text-rose-400" />
             <span>{is3DMode ? '3D ARENA' : '2D ARENA'}</span>
@@ -782,28 +884,54 @@ export default function PvpDuel() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {currentQ.opts.map((opt, i) => {
                     const isChosen = selectedChoice === i;
+                    const isCorrectOpt = i === currentQ.ans;
+                    let btnStyle =
+                      'bg-slate-950/80 border-slate-800 hover:border-cyan-500 hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer';
+
+                    if (selectedChoice !== null) {
+                      if (isCorrectOpt) {
+                        btnStyle =
+                          'bg-emerald-500/25 border-emerald-400 text-emerald-100 shadow-[0_0_15px_rgba(16,185,129,0.35)]';
+                      } else if (isChosen) {
+                        btnStyle =
+                          'bg-rose-500/25 border-rose-500 text-rose-100 shadow-[0_0_15px_rgba(244,63,94,0.35)]';
+                      } else {
+                        btnStyle = 'bg-slate-950/50 border-slate-800/60 text-slate-500 opacity-50 cursor-not-allowed';
+                      }
+                    }
+
                     return (
                       <button
                         key={i}
                         type="button"
                         disabled={selectedChoice !== null}
                         onClick={() => handleSelectChoice(i)}
-                        className={`p-3.5 rounded-xl border text-left text-xs sm:text-sm font-bold transition-all ${
-                          isChosen
-                            ? 'bg-rose-500/30 border-rose-400 text-white shadow-[0_0_15px_rgba(244,63,94,0.4)]'
-                            : 'bg-slate-950/80 border-slate-800 hover:border-cyan-500 hover:bg-slate-800 text-slate-300 hover:text-white'
-                        } ${selectedChoice !== null && !isChosen ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        className={`p-3.5 rounded-xl border text-left text-xs sm:text-sm font-bold transition-all flex items-center justify-between gap-2 ${btnStyle}`}
                       >
-                        <span className="font-mono text-slate-400 mr-2">{String.fromCharCode(65 + i)}.</span>
-                        <span>{opt}</span>
+                        <div>
+                          <span className="font-mono text-slate-400 mr-2">{String.fromCharCode(65 + i)}.</span>
+                          <span>{opt}</span>
+                        </div>
+                        {selectedChoice !== null && isCorrectOpt && (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        )}
+                        {selectedChoice !== null && isChosen && !isCorrectOpt && (
+                          <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                        )}
                       </button>
                     );
                   })}
                 </div>
 
                 {selectedChoice !== null && (
-                  <div className="text-center text-xs font-mono text-cyan-300 animate-pulse pt-1">
-                    ส่งคำตอบแล้ว! รอผลรอบถัดไป...
+                  <div
+                    className={`text-center text-xs font-mono pt-1 ${
+                      selectedChoice === currentQ.ans ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {selectedChoice === currentQ.ans
+                      ? '✅ ตอบถูกต้อง! โจมตีคู่ต่อสู้แล้ว — รอเปลี่ยนข้อ...'
+                      : `❌ ตอบผิด! คำตอบที่ถูกคือ ${String.fromCharCode(65 + currentQ.ans)} — รอเปลี่ยนข้อ...`}
                   </div>
                 )}
               </Card>
@@ -813,10 +941,10 @@ export default function PvpDuel() {
         </div>
       )}
 
-      {/* ── Screen 4: Match Finished (Victory / Defeat) ────────── */}
+      {/* ── Screen 4: Match Finished (Victory / Draw / Defeat) ─── */}
       {roomData && roomData.status === 'finished' && (
-        <Card className="p-8 glass border-slate-700 bg-slate-900/90 text-center space-y-6 shadow-2xl max-w-lg mx-auto">
-          {roomData.winnerUid === myUid ? (
+        <Card className="p-6 sm:p-8 glass border-slate-700 bg-slate-900/90 text-center space-y-6 shadow-2xl max-w-2xl mx-auto">
+          {isWinnerMatch ? (
             <>
               <div className="w-20 h-20 rounded-3xl bg-amber-500/20 border border-amber-500/50 flex items-center justify-center mx-auto shadow-[0_0_30px_rgba(245,158,11,0.5)]">
                 <Trophy className="w-12 h-12 text-amber-400 animate-bounce" />
@@ -824,20 +952,21 @@ export default function PvpDuel() {
               <h2 className="text-3xl sm:text-4xl font-black text-amber-400 uppercase tracking-widest text-glow">
                 VICTORY!
               </h2>
-              <p className="text-slate-300 font-bold">
+              <p className="text-slate-300 font-bold text-sm">
                 คุณเอาชนะคู่ต่อสู้ในการดวลไวรัส 1v1 ได้สำเร็จ!
               </p>
-              <div className="space-y-2">
-                <div className="text-xl font-black text-yellow-300 bg-amber-950/60 border border-amber-500/50 py-2.5 px-6 rounded-2xl shadow-inner inline-block">
-                  🎉 {awardedExpState !== null ? (awardedExpState > 0 ? `+${awardedExpState} EXP` : 'เข้าสู่โหมดฝึกฝน (+0 EXP)') : '+50 EXP'} และคะแนนเกียรติยศ PvP!
-                </div>
-                {dailyInfo && (
-                  <div className="text-xs text-slate-400 font-mono">
-                    โควตา PvP วันนี้: <span className="text-cyan-400 font-bold">{dailyInfo.earnedToday}</span> / {dailyInfo.cap} EXP
-                    {dailyInfo.isCapped && <span className="text-amber-400 ml-2">(รับครบโควตาวันนี้แล้ว)</span>}
-                  </div>
-                )}
+            </>
+          ) : isDrawMatch ? (
+            <>
+              <div className="w-20 h-20 rounded-3xl bg-cyan-500/20 border border-cyan-500/50 flex items-center justify-center mx-auto">
+                <Swords className="w-10 h-10 text-cyan-400" />
               </div>
+              <h2 className="text-3xl sm:text-4xl font-black text-cyan-300 uppercase tracking-widest">
+                DRAW!
+              </h2>
+              <p className="text-slate-300 font-bold text-sm">
+                เสมอกันอย่างสูสี! ทั้งสองฝ่ายมีคะแนนและพลังชีวิตเท่ากัน
+              </p>
             </>
           ) : (
             <>
@@ -847,27 +976,81 @@ export default function PvpDuel() {
               <h2 className="text-3xl sm:text-4xl font-black text-rose-500 uppercase tracking-widest">
                 DEFEATED
               </h2>
-              <p className="text-slate-400">
+              <p className="text-slate-400 text-sm">
                 คุณพ่ายแพ้ในการดวลรอบนี้ พัฒนาสเตตัสในห้องเพาะเลี้ยงแล้วลองใหม่อีกครั้ง!
               </p>
-              <div className="space-y-2">
-                <div className="text-sm font-bold text-slate-400 bg-slate-950 py-2 px-4 rounded-xl border border-slate-800 inline-block">
-                  {awardedExpState !== null ? (awardedExpState > 0 ? `+${awardedExpState} EXP` : 'โหมดฝึกฝน (+0 EXP)') : '+15 EXP'} (รางวัลการเข้าร่วม)
-                </div>
-                {dailyInfo && (
-                  <div className="text-xs text-slate-400 font-mono">
-                    โควตา PvP วันนี้: <span className="text-cyan-400 font-bold">{dailyInfo.earnedToday}</span> / {dailyInfo.cap} EXP
-                  </div>
-                )}
-              </div>
             </>
           )}
+
+          {/* Rewards Summary */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <div className="text-base sm:text-lg font-black text-yellow-300 bg-amber-950/60 border border-amber-500/50 py-2 px-5 rounded-2xl shadow-inner">
+                🎉 {awardedExpState !== null ? (awardedExpState > 0 ? `+${awardedExpState} EXP` : 'โหมดฝึกฝน (+0 EXP)') : 'กำลังบันทึก EXP...'}
+              </div>
+              {awardedExpState !== null && awardedExpState > 0 && (
+                <div className="text-sm sm:text-base font-black text-emerald-300 bg-emerald-950/60 border border-emerald-500/40 py-2 px-4 rounded-2xl">
+                  🧬 +{Math.round(awardedExpState * 0.8)} Empire Biomass
+                </div>
+              )}
+            </div>
+            <div className="text-xs text-slate-400 font-mono">
+              โควตา PvP วันนี้: <span className="text-cyan-400 font-bold">{earnedToday}</span> / {capLimit} EXP
+              {isCapped && <span className="text-amber-400 ml-2">(รับครบโควตาวันนี้แล้ว)</span>}
+            </div>
+          </div>
+
+          {/* 5-Question Match Review */}
+          <div className="text-left space-y-2 pt-2 border-t border-slate-800">
+            <div className="text-xs font-mono font-bold text-slate-400 uppercase tracking-wider">
+              ทบทวนคำถามในแมตช์นี้ ({roomData.questions.length} ข้อ)
+            </div>
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              {roomData.questions.map((q, idx) => {
+                const picked = myAnswersLog[idx];
+                const isRight = picked === q.ans;
+                return (
+                  <div
+                    key={idx}
+                    className={`p-3 rounded-xl border text-xs space-y-1 ${
+                      isRight
+                        ? 'bg-emerald-950/30 border-emerald-500/30'
+                        : 'bg-rose-950/30 border-rose-500/30'
+                    }`}
+                  >
+                    <div className="font-bold text-white flex items-start gap-2">
+                      {isRight ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      )}
+                      <span>
+                        {idx + 1}. {q.q}
+                      </span>
+                    </div>
+                    <div className="pl-6 text-emerald-300 font-semibold">
+                      เฉลย: {q.opts[q.ans]}
+                    </div>
+                    {q.explanation && (
+                      <div className="pl-6 text-slate-400 leading-relaxed">{q.explanation}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="pt-4 border-t border-slate-800 flex flex-col sm:flex-row gap-3 justify-center">
             <Button
               onClick={() => {
                 setRoomCode('');
                 setRoomData(null);
+                setIsHostMode(false);
+                setSelectedChoice(null);
+                setMyAnswersLog({});
+                setAwardedExpState(null);
+                setTimeLeft(15);
+                advancingRoundRef.current = -1;
                 rewardClaimedRef.current = false;
               }}
               className="py-5 font-black bg-rose-600 hover:bg-rose-500 text-white uppercase tracking-wider"

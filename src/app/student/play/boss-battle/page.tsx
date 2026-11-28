@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import { 
   Shield, 
   Sword, 
@@ -13,18 +13,14 @@ import {
   Swords, 
   Box, 
   Eye, 
-  Sparkles, 
   Flame, 
-  Zap, 
-  AlertOctagon,
+  LogOut,
   RotateCcw
 } from 'lucide-react';
 import Link from 'next/link';
 import { SVGVirus } from '@/components/ui/SVGVirus';
 import { sfx } from '@/utils/sound';
 import { useAuth } from '@/contexts/AuthContext';
-import { doc, updateDoc, increment } from 'firebase/firestore';
-import { db } from '@/lib/firebase/config';
 import { useLiveTracking } from '@/hooks/useLiveTracking';
 import { awardDailyCappedExp, getDailyExpInfo, DailyExpInfo } from '@/lib/dailyExpCap';
 
@@ -212,13 +208,20 @@ const BOSSES = [
 
 const PLAYER_MAX_HP = 100;
 
-const shuffle = (array: any[]) => [...array].sort(() => Math.random() - 0.5);
+function fisherYatesShuffle<T>(array: T[]): T[] {
+  const arr = [...array];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
 
 const formatBossQuestions = (bossQuestions: any[]) => {
-  return shuffle(
+  return fisherYatesShuffle(
     bossQuestions.map(q => ({
       ...q,
-      choices: shuffle(q.choices || [])
+      choices: fisherYatesShuffle(q.choices || []),
     }))
   );
 };
@@ -227,68 +230,144 @@ export default function BossBattle() {
   const { appUser } = useAuth();
   const [currentBossIndex, setCurrentBossIndex] = useState(0);
   const currentBoss = BOSSES[currentBossIndex];
-  
-  const [questions, setQuestions] = useState(() => formatBossQuestions(currentBoss.questions));
+
+  // Deterministic initial state (hydration-safe), shuffled on client mount
+  const [questions, setQuestions] = useState(() => currentBoss.questions);
   const [bossHp, setBossHp] = useState(currentBoss.maxHp);
   const [playerHp, setPlayerHp] = useState(PLAYER_MAX_HP);
   const [currentQ, setCurrentQ] = useState(0);
+  const [streak, setStreak] = useState(0);
   const [battleState, setBattleState] = useState<'idle' | 'attacking' | 'damaged' | 'victory' | 'defeat' | 'transitioning'>('idle');
-  const [damageText, setDamageText] = useState<{value: number, type: 'boss' | 'player'} | null>(null);
+  const [damageText, setDamageText] = useState<{ value: number; type: 'boss' | 'player'; isCrit?: boolean } | null>(null);
   const [dailyInfo, setDailyInfo] = useState<DailyExpInfo | null>(null);
+
+  // Client-side accumulated raid progress (1 single Firestore write on finishRaid!)
+  const [defeatedInRun, setDefeatedInRun] = useState<string[]>([]);
+  const [defeatedAllTime, setDefeatedAllTime] = useState<string[]>([]);
   const [totalAwardedExp, setTotalAwardedExp] = useState(0);
-  const [lastBossAwardedExp, setLastBossAwardedExp] = useState<number | null>(null);
+  const [awardedBiomass, setAwardedBiomass] = useState(0);
   const [arenaViewMode, setArenaViewMode] = useState<'3d' | '2d'>('3d');
+  const hasAwardedRef = useRef(false);
 
+  useLiveTracking(
+    'boss-battle',
+    `ด่าน: ${currentBossIndex + 1}/${BOSSES.length} | เลือดบอส: ${bossHp}/${currentBoss.maxHp} | เลือดผู้เล่น: ${playerHp}/${PLAYER_MAX_HP}`
+  );
 
-  useLiveTracking('boss-battle', `ด่าน: ${currentBossIndex + 1}/${BOSSES.length} | เลือดบอส: ${bossHp}/${currentBoss.maxHp} | เลือดผู้เล่น: ${playerHp}/${PLAYER_MAX_HP}`);
-  
-  React.useEffect(() => {
+  // Hydration-safe shuffle + load defeated bosses from localStorage (0 Firestore reads)
+  useEffect(() => {
+    setQuestions(formatBossQuestions(BOSSES[0].questions));
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('virusgo_defeated_bosses');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setDefeatedAllTime(parsed);
+        }
+      } catch (_) {}
+    }
+  }, []);
+
+  // Fetch daily cap once on mount (1 Read)
+  useEffect(() => {
     if (appUser) {
       getDailyExpInfo(appUser.uid, 'boss-battle').then(setDailyInfo);
     }
   }, [appUser]);
 
+  // Single batched Firestore commit when raid ends (reduces 21 reads + 20 writes -> 2 reads + 2 writes!)
+  const finishRaid = useCallback(
+    async (outcome: 'victory' | 'defeat', defeatedList: string[]) => {
+      setBattleState(outcome);
+      const intendedExp = defeatedList.length * 50;
+      if (!appUser || hasAwardedRef.current || intendedExp <= 0) return;
+
+      hasAwardedRef.current = true;
+      try {
+        const res = await awardDailyCappedExp(
+          appUser.uid,
+          'boss-battle',
+          `Boss Raid (${defeatedList.length} บอส: ${defeatedList.slice(0, 2).join(', ')})`,
+          intendedExp,
+          intendedExp
+        );
+        setTotalAwardedExp(res.awardedExp);
+        setAwardedBiomass(res.awardedExp > 0 ? Math.max(5, Math.round(res.awardedExp * 0.8)) : 0);
+        setDailyInfo(prev =>
+          prev
+            ? {
+                ...prev,
+                earnedToday: prev.earnedToday + res.awardedExp,
+                remainingToday: res.remainingCap,
+                isCapped: res.isCapped,
+              }
+            : null
+        );
+      } catch (e) {
+        console.error('Failed to save Boss Raid EXP:', e);
+      }
+    },
+    [appUser]
+  );
+
+  const handleResetRaid = (startBossIdx: number = 0) => {
+    sfx.click();
+    const targetBoss = BOSSES[startBossIdx] || BOSSES[0];
+    setCurrentBossIndex(startBossIdx);
+    setBossHp(targetBoss.maxHp);
+    setQuestions(formatBossQuestions(targetBoss.questions));
+    setCurrentQ(0);
+    setPlayerHp(PLAYER_MAX_HP);
+    setStreak(0);
+    setDefeatedInRun([]);
+    setTotalAwardedExp(0);
+    setAwardedBiomass(0);
+    setDamageText(null);
+    hasAwardedRef.current = false;
+    setBattleState('idle');
+  };
+
   const question = questions[currentQ] || questions[questions.length - 1];
 
-  const handleAnswer = async (choice: string) => {
+  const handleAnswer = (choice: string) => {
     if (battleState !== 'idle') return;
 
     const isCorrect = choice === question.answer;
 
     if (isCorrect) {
+      const nextStreak = streak + 1;
+      setStreak(nextStreak);
+      const isCrit = nextStreak >= 3;
+      const finalDamage = isCrit ? Math.round(question.damage * 1.5) : question.damage;
+
       setBattleState('attacking');
       sfx.attack();
-      setDamageText({ value: question.damage, type: 'boss' });
-      
-      setTimeout(async () => {
-        const newBossHp = Math.max(0, bossHp - question.damage);
+      setDamageText({ value: finalDamage, type: 'boss', isCrit });
+
+      setTimeout(() => {
+        const newBossHp = Math.max(0, bossHp - finalDamage);
         setBossHp(newBossHp);
-        setBattleState('idle');
         setDamageText(null);
-        
+
         if (newBossHp <= 0) {
-          const bossExp = 50; // 50 EXP per boss (Total 150 EXP for 3 bosses)
-          
-          // Award EXP for this defeated boss immediately
-          if (appUser) {
-            try {
-              const res = await awardDailyCappedExp(
-                appUser.uid,
-                'boss-battle',
-                `Boss Raid: ${currentBoss.name}`,
-                bossExp,
-                bossExp
-              );
-              setLastBossAwardedExp(res.awardedExp);
-              setTotalAwardedExp(prev => prev + res.awardedExp);
-              getDailyExpInfo(appUser.uid, 'boss-battle').then(setDailyInfo);
-            } catch (e) {
-              console.error('Failed to save EXP:', e);
+          const nextDefeated = defeatedInRun.includes(currentBoss.name)
+            ? defeatedInRun
+            : [...defeatedInRun, currentBoss.name];
+          setDefeatedInRun(nextDefeated);
+
+          // Persist defeated boss badge in localStorage
+          setDefeatedAllTime(prev => {
+            const next = prev.includes(currentBoss.name) ? prev : [...prev, currentBoss.name];
+            if (typeof window !== 'undefined') {
+              localStorage.setItem('virusgo_defeated_bosses', JSON.stringify(next));
             }
-          }
+            return next;
+          });
+
+          // Heal +30 HP between bosses so 10-boss rush is fair & rewarding!
+          setPlayerHp(prev => Math.min(PLAYER_MAX_HP, prev + 30));
 
           if (currentBossIndex < BOSSES.length - 1) {
-            // Transition to next boss
             setBattleState('transitioning');
             sfx.correct();
             setTimeout(() => {
@@ -298,31 +377,34 @@ export default function BossBattle() {
               setQuestions(formatBossQuestions(nextBoss.questions));
               setCurrentQ(0);
               setBattleState('idle');
-            }, 3000); // 3 seconds transition
+            }, 2200);
           } else {
-            // Final victory
-            setTimeout(() => setBattleState('victory'), 500);
             sfx.correct();
+            finishRaid('victory', nextDefeated);
           }
         } else {
-          setCurrentQ(prev => prev + 1);
+          setBattleState('idle');
+          setCurrentQ(prev => (prev + 1) % questions.length);
         }
-      }, 1000);
+      }, 900);
     } else {
+      setStreak(0);
       setBattleState('damaged');
       sfx.damage();
       setDamageText({ value: 20, type: 'player' });
-      
+
       setTimeout(() => {
-        setPlayerHp(prev => Math.max(0, prev - 20));
-        setBattleState('idle');
+        const nextHp = Math.max(0, playerHp - 20);
+        setPlayerHp(nextHp);
         setDamageText(null);
-        
-        if (playerHp - 20 <= 0) {
-          setTimeout(() => setBattleState('defeat'), 500);
+
+        if (nextHp <= 0) {
           sfx.wrong();
+          finishRaid('defeat', defeatedInRun);
+        } else {
+          setBattleState('idle');
         }
-      }, 1000);
+      }, 900);
     }
   };
 
@@ -387,26 +469,38 @@ export default function BossBattle() {
             </div>
           </div>
         ) : null}
-        <p className="text-xl text-slate-400 font-mono">
-          {isVictory 
-            ? (totalAwardedExp > 0 
-                ? `คุณได้กำจัดบอสสำเร็จ! ได้รับ EXP รวมรอบนี้ +${totalAwardedExp} EXP!` 
-                : `คุณได้กำจัดบอสสำเร็จ! (โหมดฝึกซ้อม: สะสมครบโควตาประจำวันแล้ว)`)
-            : isTransitioning 
-            ? (lastBossAwardedExp !== null && lastBossAwardedExp > 0 
-                ? `กำจัด ${BOSSES[currentBossIndex]?.name || 'บอส'} สำเร็จ (+${lastBossAwardedExp} EXP)! เตรียมรับมือบอสตัวถัดไป...`
-                : `กำจัด ${BOSSES[currentBossIndex]?.name || 'บอส'} สำเร็จ (โหมดฝึกซ้อม)! เตรียมรับมือบอสตัวถัดไป...`)
-            : 'ระบบภูมิคุ้มกันของคุณถูกทำลาย (สามารถกดลองใหม่ได้เสมอ)'}
+        <p className="text-lg sm:text-xl text-slate-300 font-mono">
+          {isVictory
+            ? `กำจัดบอสสำเร็จ ${defeatedInRun.length} ตัว!`
+            : isTransitioning
+              ? `กำจัด ${BOSSES[currentBossIndex]?.name || 'บอส'} สำเร็จ! (+30 HP ฟื้นฟู) เตรียมรับมือบอสตัวถัดไป...`
+              : defeatedInRun.length > 0
+                ? `พ่ายแพ้หลังกำจัดบอสได้ ${defeatedInRun.length} ตัว`
+                : 'ระบบภูมิคุ้มกันของคุณถูกทำลาย (สามารถกดลองใหม่ได้เสมอ)'}
         </p>
-        {dailyInfo && isVictory && (
-          <div className="inline-block px-4 py-2 rounded-xl bg-slate-900/60 border border-slate-800 text-sm font-medium text-slate-300">
-            โควตาบอสประจำวัน: <span className="font-bold text-amber-400">{dailyInfo.earnedToday}</span> / {dailyInfo.cap} EXP
+
+        {!isTransitioning && (totalAwardedExp > 0 || awardedBiomass > 0) && (
+          <div className="flex flex-wrap items-center justify-center gap-3 font-mono">
+            <span className="px-4 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-black text-base">
+              +{totalAwardedExp} EXP
+            </span>
+            {awardedBiomass > 0 && (
+              <span className="px-4 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 font-black text-base">
+                🧬 +{awardedBiomass} Empire Biomass
+              </span>
+            )}
+          </div>
+        )}
+
+        {dailyInfo && !isTransitioning && (
+          <div className="inline-block px-4 py-2 rounded-xl bg-slate-900/60 border border-slate-800 text-xs font-mono text-slate-300">
+            โควตาบอสประจำวัน: <span className="font-bold text-amber-400">{dailyInfo.earnedToday}</span> / {dailyInfo.cap} EXP • ปราบแล้วรวม {defeatedAllTime.length}/{BOSSES.length} บอส
           </div>
         )}
         {!isTransitioning && (
-          <div className="flex justify-center gap-4 pt-8">
-            <Button onClick={() => window.location.reload()} size="lg" className="font-bold uppercase tracking-widest">
-              {isVictory ? 'เล่นอีกครั้ง' : 'พยายามใหม่'}
+          <div className="flex justify-center gap-4 pt-6">
+            <Button onClick={() => handleResetRaid(0)} size="lg" className="font-bold uppercase tracking-widest cursor-pointer">
+              <RotateCcw className="w-4 h-4 mr-2" /> {isVictory ? 'เล่นอีกครั้ง' : 'พยายามใหม่'}
             </Button>
             <Link href="/student/play">
               <Button variant="secondary" size="lg" className="font-bold uppercase tracking-widest">กลับสู่ฐาน</Button>
@@ -451,10 +545,27 @@ export default function BossBattle() {
               >
                 {BOSSES.map((b, i) => (
                   <option key={`${b.name}-${i}`} value={i} className="bg-slate-900 text-white">
-                    บอสที่ {i + 1}: {b.name}
+                    {defeatedAllTime.includes(b.name) ? '✅ ' : ''}บอสที่ {i + 1}: {b.name}
                   </option>
                 ))}
               </select>
+              {defeatedInRun.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.click();
+                    finishRaid('victory', defeatedInRun);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-mono font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <LogOut className="w-3 h-3" /> รับรางวัล ({defeatedInRun.length} บอส)
+                </button>
+              )}
+              {streak >= 2 && (
+                <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-mono font-black flex items-center gap-1">
+                  <Flame className="w-3 h-3" /> {streak}x {streak >= 3 ? '(CRIT 1.5x!)' : ''}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -558,7 +669,7 @@ export default function BossBattle() {
               animate={{ opacity: 0, y: -60 }}
               className="absolute font-black text-3xl md:text-4xl text-danger mt-12 drop-shadow-md text-glow z-30"
             >
-              -{damageText.value}
+              -{damageText.value}{damageText.isCrit ? ' CRIT!' : ''}
             </motion.div>
           )}
         </div>
@@ -642,7 +753,7 @@ export default function BossBattle() {
               animate={{ opacity: 0, y: -60 }}
               className="absolute font-black text-3xl md:text-4xl text-amber-300 mt-12 drop-shadow-md text-glow z-30"
             >
-              -{damageText.value}
+              -{damageText.value}{damageText.isCrit ? ' CRIT!' : ''}
             </motion.div>
           )}
         </div>

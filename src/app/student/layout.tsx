@@ -17,7 +17,7 @@ export default function StudentLayout({
         
         <CohortOnboardingModal />
         <Navigation />
-        <main className="flex-1 w-full pt-16 pb-36 relative z-10">
+        <main className="flex-1 w-full pt-14 md:pt-16 pb-24 md:pb-28 relative z-10">
           <div className="p-4 md:p-8 max-w-7xl mx-auto">
             {children}
           </div>
