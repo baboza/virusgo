@@ -25,10 +25,13 @@ import {
   FlaskConical,
   Droplets,
   Swords,
-  HeartPulse,
-  Wind,
   Skull,
-  Crown
+  Crown,
+  Flame,
+  Star,
+  Map as MapIcon,
+  Crosshair,
+  Users
 } from 'lucide-react';
 import { sfx } from '@/utils/sound';
 import { useAuth } from '@/contexts/AuthContext';
@@ -40,575 +43,31 @@ import {
 } from '@/lib/dailyExpCap';
 import { getEffectivePetStats } from '@/lib/petBalance';
 import { ALL_15_CHAPTER_QUESTIONS, MasterQuestion } from '@/data/veterinaryVirologyContent';
+import {
+  BranchKey,
+  CampaignProgress,
+  DifficultyMode,
+  EnemySpawn,
+  Point2D,
+  SpellKey,
+  TowerKey,
+  UpgradeTreeState
+} from '@/lib/bioDefense/types';
+import { MAX_BASE_TOWER_LEVEL, TOWER_DEFS, TOWER_ORDER } from '@/lib/bioDefense/towers';
+import { STAGES } from '@/lib/bioDefense/stages';
+import {
+  DEFAULT_CAMPAIGN_PROGRESS,
+  loadCampaignProgress,
+  saveCampaignProgress
+} from '@/lib/bioDefense/upgrades';
+import CampaignMap from '@/components/bioDefense/CampaignMap';
+import UpgradeTreeModal from '@/components/bioDefense/UpgradeTreeModal';
+import BestiaryModal from '@/components/bioDefense/BestiaryModal';
 
-// ── Adaptive Logical Canvas Dimensions ──────────────────────────────────────
-// Desktop (>= 768px): Wide tactical battlefield (760 x 400)
-// Mobile  (<  768px): True 1:1 Portrait battlefield (380 x 490, Top-to-Bottom)
 const DESKTOP_W = 760;
 const DESKTOP_H = 400;
 const MOBILE_W = 380;
 const MOBILE_H = 490;
-const MAX_TOWER_LEVEL = 5;
-
-type TowerKey = 'alcohol' | 'bleach' | 'bcell' | 'tcell';
-type VirusKind = 'enveloped' | 'naked' | 'intracellular';
-
-interface TowerDef {
-  key: TowerKey;
-  name: string;
-  shortName: string;
-  compactTag: string;
-  cost: number;
-  range: number;
-  dmg: number;
-  fireRate: number;
-  splash?: number;
-  slow?: number;
-  color: string;
-  badgeClass: string;
-  roleTh: string;
-  virologyNote: string;
-}
-
-const TOWER_DEFS: Record<TowerKey, TowerDef> = {
-  alcohol: {
-    key: 'alcohol',
-    name: '70% Ethyl Alcohol',
-    shortName: 'Alcohol',
-    compactTag: 'x2.5 Env',
-    cost: 40,
-    range: 124,
-    dmg: 24,
-    fireRate: 0.75,
-    color: '#06b6d4',
-    badgeClass: 'border-cyan-400 bg-cyan-500/15 text-cyan-300',
-    roleTh: 'ละลายไขมัน (x2.5 ใส่ Enveloped)',
-    virologyNote: 'ยิง Naked Virus ไม่เข้า (0 DMG) เพราะไม่มีชั้นไขมัน Envelope!'
-  },
-  bleach: {
-    key: 'bleach',
-    name: 'Bleach (NaOCl 1:30)',
-    shortName: 'Bleach',
-    compactTag: 'ฆ่า Naked',
-    cost: 65,
-    range: 118,
-    dmg: 30,
-    fireRate: 1.02,
-    splash: 44,
-    color: '#f59e0b',
-    badgeClass: 'border-amber-400 bg-amber-500/15 text-amber-300',
-    roleTh: 'ทำลาย Naked Capsid + กระจายวงกว้าง',
-    virologyNote: 'ออกซิไดซ์โปรตีน Capsid กำจัด Naked Virus (CPV-2, FMDV, CAV-1) ได้ชะงัด!'
-  },
-  bcell: {
-    key: 'bcell',
-    name: 'B-Cell (Neutralizing IgG)',
-    shortName: 'B-Cell',
-    compactTag: 'ชะลอ 45%',
-    cost: 55,
-    range: 132,
-    dmg: 16,
-    fireRate: 0.54,
-    slow: 0.45,
-    color: '#10b981',
-    badgeClass: 'border-emerald-400 bg-emerald-500/15 text-emerald-300',
-    roleTh: 'ดักจับไวรัส • ลดความเร็วเคลื่อนที่ 45%',
-    virologyNote: 'แอนติบอดีทรงตัว Y จับโปรตีนผิวไวรัสนอกเซลล์ ชะลอการบุกสู่อวัยวะ'
-  },
-  tcell: {
-    key: 'tcell',
-    name: 'CD8+ Cytotoxic T-Cell',
-    shortName: 'T-Cell',
-    compactTag: 'บอส x2.2',
-    cost: 80,
-    range: 148,
-    dmg: 48,
-    fireRate: 1.08,
-    color: '#a855f7',
-    badgeClass: 'border-purple-400 bg-purple-500/15 text-purple-300',
-    roleTh: 'เจาะเกราะสูง • ปราบบอสในเซลล์ x2.2',
-    virologyNote: 'จดจำ MHC-I ทำลายเซลล์ติดเชื้อและบอสที่ซ่อนใน Macrophage (FIPV/ASFV/PRRSV)'
-  }
-};
-
-interface EnemySpawn {
-  name: string;
-  kind: VirusKind;
-  hp: number;
-  speed: number;
-  reward: number;
-  color: string;
-  delay: number;
-  isBoss?: boolean;
-  isFinalBoss?: boolean;
-}
-
-interface StageWave {
-  isBossWave?: boolean;
-  bossTier?: 'mid' | 'final';
-  hint: string;
-  enemies: EnemySpawn[];
-}
-
-interface MapGeometry {
-  path: { x: number; y: number }[];
-  pads: { x: number; y: number }[];
-}
-
-interface StageConfig {
-  id: 'crypts' | 'alveoli' | 'cns';
-  shortTab: string;
-  name: string;
-  nameTh: string;
-  organLabel: string;
-  expReward: number;
-  startAtp: number;
-  starterPadIdx: number;
-  desktopMap: MapGeometry;
-  mobileMap: MapGeometry;
-  waves: StageWave[];
-}
-
-// Helper to build clean staggered enemy waves
-const buildPack = (
-  items: {
-    name: string;
-    kind: VirusKind;
-    hp: number;
-    speed: number;
-    reward: number;
-    color: string;
-    count: number;
-    spacing?: number;
-    isBoss?: boolean;
-    isFinalBoss?: boolean;
-  }[]
-): EnemySpawn[] => {
-  const result: EnemySpawn[] = [];
-  let cursor = 0.25;
-  for (const group of items) {
-    const gap = group.spacing ?? 1.05;
-    for (let i = 0; i < group.count; i++) {
-      result.push({
-        name: group.name,
-        kind: group.kind,
-        hp: group.hp,
-        speed: group.speed,
-        reward: group.reward,
-        color: group.color,
-        delay: Number(cursor.toFixed(2)),
-        isBoss: group.isBoss,
-        isFinalBoss: group.isFinalBoss
-      });
-      cursor += gap;
-    }
-  }
-  return result;
-};
-
-// ── 3 STAGES × 10 WAVES EACH (MID-BOSS AT WAVE 5 & FINAL BOSS AT WAVE 10) ───
-const STAGES: StageConfig[] = [
-  {
-    id: 'crypts',
-    shortTab: '1. ลำไส้',
-    name: 'Stage 1: Intestinal Crypts',
-    nameTh: 'เยื่อบุลำไส้ (10 Waves • บอสเวฟ 5 & 10)',
-    organLabel: 'Crypts',
-    expReward: 80,
-    startAtp: 115,
-    starterPadIdx: 1,
-    desktopMap: {
-      path: [
-        { x: 24, y: 95 },
-        { x: 175, y: 95 },
-        { x: 175, y: 295 },
-        { x: 385, y: 295 },
-        { x: 385, y: 95 },
-        { x: 585, y: 95 },
-        { x: 585, y: 285 },
-        { x: 705, y: 285 }
-      ],
-      pads: [
-        { x: 102, y: 190 },
-        { x: 245, y: 195 },
-        { x: 318, y: 195 },
-        { x: 102, y: 295 },
-        { x: 450, y: 195 },
-        { x: 520, y: 195 },
-        { x: 485, y: 325 },
-        { x: 648, y: 190 }
-      ]
-    },
-    mobileMap: {
-      path: [
-        { x: 65, y: 30 },
-        { x: 65, y: 96 },
-        { x: 315, y: 96 },
-        { x: 315, y: 216 },
-        { x: 65, y: 216 },
-        { x: 65, y: 336 },
-        { x: 315, y: 336 },
-        { x: 315, y: 440 }
-      ],
-      pads: [
-        { x: 92, y: 156 },
-        { x: 172, y: 156 },
-        { x: 252, y: 156 },
-        { x: 130, y: 276 },
-        { x: 212, y: 276 },
-        { x: 292, y: 276 },
-        { x: 152, y: 398 },
-        { x: 245, y: 398 }
-      ]
-    },
-    waves: [
-      {
-        hint: 'Wave 1/10: พบ CDV (Enveloped) และ CPV-2 (Naked — ทน Alcohol! รีบสร้าง Bleach ช่วยสกัด)',
-        enemies: buildPack([
-          { name: 'CDV', kind: 'enveloped', hp: 85, speed: 42, reward: 10, color: '#fb7185', count: 2, spacing: 1.2 },
-          { name: 'CPV-2', kind: 'naked', hp: 100, speed: 38, reward: 12, color: '#38bdf8', count: 2, spacing: 1.3 }
-        ])
-      },
-      {
-        hint: 'Wave 2/10: PEDV (Coronavirus มีเปลือกไขมัน) บุกสลับกับ CPV-2',
-        enemies: buildPack([
-          { name: 'PEDV', kind: 'enveloped', hp: 105, speed: 46, reward: 10, color: '#fbbf24', count: 3, spacing: 1.0 },
-          { name: 'CPV-2', kind: 'naked', hp: 118, speed: 40, reward: 12, color: '#38bdf8', count: 2, spacing: 1.2 }
-        ])
-      },
-      {
-        hint: 'Wave 3/10: Rotavirus (Naked dsRNA ทนสิ่งแวดล้อม) ผสมโรงกับ TGEV (Enveloped)',
-        enemies: buildPack([
-          { name: 'Rotavirus', kind: 'naked', hp: 135, speed: 42, reward: 11, color: '#60a5fa', count: 3, spacing: 1.05 },
-          { name: 'TGEV', kind: 'enveloped', hp: 125, speed: 48, reward: 11, color: '#f97316', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 4/10: FPLV (หัดแมว Naked Parvovirus เกราะหนา) — เตรียมพร้อมก่อนบอส Wave 5!',
-        enemies: buildPack([
-          { name: 'FPLV', kind: 'naked', hp: 165, speed: 43, reward: 12, color: '#38bdf8', count: 3, spacing: 1.0 },
-          { name: 'CDV', kind: 'enveloped', hp: 145, speed: 52, reward: 11, color: '#fb7185', count: 3, spacing: 0.9 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'mid',
-        hint: 'MID-BOSS WAVE 5/10: บอส CAV-1 (Naked Adenovirus ตับอักเสบสุนัข — ทน Alcohol! ใช้ Bleach + T-Cell รุมยิง!)',
-        enemies: buildPack([
-          { name: 'CPV-2', kind: 'naked', hp: 165, speed: 44, reward: 12, color: '#38bdf8', count: 2, spacing: 0.95 },
-          { name: 'BOSS: CAV-1', kind: 'naked', hp: 620, speed: 30, reward: 48, color: '#0ea5e9', count: 1, spacing: 1.6, isBoss: true },
-          { name: 'PEDV', kind: 'enveloped', hp: 155, speed: 50, reward: 11, color: '#fbbf24', count: 3, spacing: 0.9 }
-        ])
-      },
-      {
-        hint: 'Wave 6/10: ฝูง FCV (Feline Calicivirus — Naked วิ่งไว) บุกทะลวงหลังศึกบอส!',
-        enemies: buildPack([
-          { name: 'FCV', kind: 'naked', hp: 160, speed: 54, reward: 11, color: '#22d3ee', count: 4, spacing: 0.85 },
-          { name: 'CCoV', kind: 'enveloped', hp: 175, speed: 48, reward: 11, color: '#fbbf24', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 7/10: BVDV (Mucosal Disease ซ่อนในเซลล์ภูมิคุ้มกัน!) — ป้อม CD8+ T-Cell ยิงแรง x2.2',
-        enemies: buildPack([
-          { name: 'BVDV', kind: 'intracellular', hp: 230, speed: 40, reward: 14, color: '#c084fc', count: 3, spacing: 1.1 },
-          { name: 'Rotavirus', kind: 'naked', hp: 195, speed: 45, reward: 12, color: '#60a5fa', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 8/10: ทัพไวรัสไร้เปลือก CPV-2c กลายพันธุ์ + FPLV ดาหน้าบุก Crypts!',
-        enemies: buildPack([
-          { name: 'CPV-2c', kind: 'naked', hp: 235, speed: 48, reward: 13, color: '#38bdf8', count: 4, spacing: 0.85 },
-          { name: 'FPLV', kind: 'naked', hp: 250, speed: 44, reward: 13, color: '#0284c7', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 9/10: คลื่นผสมความเร็วสูง BVDV + PEDV + FCV — อัปเกรดป้อมรับมือไฟนอลบอส!',
-        enemies: buildPack([
-          { name: 'PEDV', kind: 'enveloped', hp: 230, speed: 56, reward: 12, color: '#fbbf24', count: 4, spacing: 0.75 },
-          { name: 'BVDV', kind: 'intracellular', hp: 280, speed: 43, reward: 14, color: '#c084fc', count: 3, spacing: 0.95 },
-          { name: 'FCV', kind: 'naked', hp: 225, speed: 56, reward: 12, color: '#22d3ee', count: 3, spacing: 0.8 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'final',
-        hint: 'FINAL BOSS WAVE 10/10: มหาบอส FIPV (ซ่อนใน Macrophage) + รองบอส CPV-2c Alpha บุกพร้อมกัน!',
-        enemies: buildPack([
-          { name: 'CPV-2c', kind: 'naked', hp: 260, speed: 48, reward: 13, color: '#38bdf8', count: 3, spacing: 0.85 },
-          { name: 'SUB-BOSS: CPV-Alpha', kind: 'naked', hp: 720, speed: 34, reward: 45, color: '#0284c7', count: 1, spacing: 1.5, isBoss: true },
-          { name: 'PEDV', kind: 'enveloped', hp: 245, speed: 56, reward: 12, color: '#fbbf24', count: 3, spacing: 0.8 },
-          { name: 'FINAL BOSS: FIPV', kind: 'intracellular', hp: 1150, speed: 28, reward: 95, color: '#d946ef', count: 1, spacing: 1.4, isBoss: true, isFinalBoss: true }
-        ])
-      }
-    ]
-  },
-  {
-    id: 'alveoli',
-    shortTab: '2. ถุงลมปอด',
-    name: 'Stage 2: Alveolar Airway',
-    nameTh: 'ถุงลมปอดและฟาร์มปศุสัตว์ (10 Waves • บอสเวฟ 5 & 10)',
-    organLabel: 'Alveoli',
-    expReward: 100,
-    startAtp: 125,
-    starterPadIdx: 1,
-    desktopMap: {
-      path: [
-        { x: 24, y: 295 },
-        { x: 195, y: 295 },
-        { x: 195, y: 100 },
-        { x: 460, y: 100 },
-        { x: 460, y: 295 },
-        { x: 620, y: 295 },
-        { x: 620, y: 145 },
-        { x: 705, y: 145 }
-      ],
-      pads: [
-        { x: 118, y: 195 },
-        { x: 270, y: 198 },
-        { x: 385, y: 198 },
-        { x: 328, y: 305 },
-        { x: 540, y: 195 },
-        { x: 540, y: 95 },
-        { x: 680, y: 245 },
-        { x: 118, y: 100 }
-      ]
-    },
-    mobileMap: {
-      path: [
-        { x: 315, y: 30 },
-        { x: 315, y: 96 },
-        { x: 65, y: 96 },
-        { x: 65, y: 216 },
-        { x: 315, y: 216 },
-        { x: 315, y: 336 },
-        { x: 105, y: 336 },
-        { x: 105, y: 440 }
-      ],
-      pads: [
-        { x: 132, y: 156 },
-        { x: 212, y: 156 },
-        { x: 292, y: 156 },
-        { x: 92, y: 276 },
-        { x: 172, y: 276 },
-        { x: 250, y: 276 },
-        { x: 178, y: 398 },
-        { x: 268, y: 398 }
-      ]
-    },
-    waves: [
-      {
-        hint: 'Wave 1/10: H5N1 (Enveloped วิ่งไว) บุกมาพร้อม FMDV (Naked Picornavirus)',
-        enemies: buildPack([
-          { name: 'H5N1', kind: 'enveloped', hp: 95, speed: 54, reward: 10, color: '#f43f5e', count: 3, spacing: 1.05 },
-          { name: 'FMDV', kind: 'naked', hp: 120, speed: 45, reward: 12, color: '#f59e0b', count: 2, spacing: 1.2 }
-        ])
-      },
-      {
-        hint: 'Wave 2/10: Swine Flu H1N1 (Enveloped) ผสมกับ FCV ทางเดินหายใจแมว (Naked)',
-        enemies: buildPack([
-          { name: 'H1N1', kind: 'enveloped', hp: 115, speed: 54, reward: 11, color: '#fb7185', count: 3, spacing: 1.0 },
-          { name: 'FCV', kind: 'naked', hp: 135, speed: 48, reward: 12, color: '#22d3ee', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 3/10: NDV นิวคาสเซิล (Enveloped) และฝูง FMDV ระบาดหนักในคอกสัตว์',
-        enemies: buildPack([
-          { name: 'NDV', kind: 'enveloped', hp: 140, speed: 54, reward: 11, color: '#f97316', count: 3, spacing: 0.95 },
-          { name: 'FMDV', kind: 'naked', hp: 160, speed: 47, reward: 12, color: '#f59e0b', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 4/10: BoHV-1 (Herpesvirus แฝงตัวในเซลล์) เริ่มบุก — เตรียม CD8+ T-Cell ให้พร้อม!',
-        enemies: buildPack([
-          { name: 'BoHV-1', kind: 'intracellular', hp: 195, speed: 40, reward: 14, color: '#a855f7', count: 3, spacing: 1.1 },
-          { name: 'H5N1', kind: 'enveloped', hp: 145, speed: 58, reward: 11, color: '#f43f5e', count: 3, spacing: 0.9 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'mid',
-        hint: 'MID-BOSS WAVE 5/10: บอส PRRSV (โจมตี Alveolar Macrophage!) — ใช้ CD8+ T-Cell เจาะเกราะ!',
-        enemies: buildPack([
-          { name: 'H1N1', kind: 'enveloped', hp: 165, speed: 56, reward: 11, color: '#fb7185', count: 3, spacing: 0.85 },
-          { name: 'BOSS: PRRSV', kind: 'intracellular', hp: 720, speed: 31, reward: 52, color: '#38bdf8', count: 1, spacing: 1.5, isBoss: true },
-          { name: 'FMDV', kind: 'naked', hp: 185, speed: 48, reward: 12, color: '#f59e0b', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 6/10: IBV หลอดลมอักเสบติดต่อไก่ (Enveloped) + FMDV Type O (Naked)',
-        enemies: buildPack([
-          { name: 'IBV', kind: 'enveloped', hp: 190, speed: 54, reward: 11, color: '#fbbf24', count: 4, spacing: 0.85 },
-          { name: 'FMDV-O', kind: 'naked', hp: 215, speed: 49, reward: 12, color: '#f59e0b', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 7/10: ทัพไวรัสแฝงตัว FeHV-1 & BoHV-1 บุกพร้อมกัน!',
-        enemies: buildPack([
-          { name: 'FeHV-1', kind: 'intracellular', hp: 250, speed: 42, reward: 14, color: '#c084fc', count: 3, spacing: 1.0 },
-          { name: 'BoHV-1', kind: 'intracellular', hp: 265, speed: 40, reward: 14, color: '#a855f7', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 8/10: ละอองลอยความเร็วสูง H5N1 HPAI + FMDV-Asia1 (ใช้ B-Cell ชะลอความเร็ว!)',
-        enemies: buildPack([
-          { name: 'H5N1-HPAI', kind: 'enveloped', hp: 220, speed: 64, reward: 12, color: '#f43f5e', count: 5, spacing: 0.75 },
-          { name: 'FMDV-A', kind: 'naked', hp: 255, speed: 52, reward: 13, color: '#f59e0b', count: 3, spacing: 0.9 }
-        ])
-      },
-      {
-        hint: 'Wave 9/10: PCV2 (Naked Circovirus ทนทานสูง) จับคู่กับ PRRSV (Porcine Respiratory Complex!)',
-        enemies: buildPack([
-          { name: 'PCV2', kind: 'naked', hp: 295, speed: 45, reward: 14, color: '#38bdf8', count: 4, spacing: 0.9 },
-          { name: 'PRRSV-Strain', kind: 'intracellular', hp: 310, speed: 42, reward: 15, color: '#818cf8', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'final',
-        hint: 'FINAL BOSS WAVE 10/10: มหาบอสอหิวาต์แอฟริกาในสุกร ASFV + รองบอส PRRSV Mutant!',
-        enemies: buildPack([
-          { name: 'H5N1-HPAI', kind: 'enveloped', hp: 250, speed: 64, reward: 12, color: '#f43f5e', count: 3, spacing: 0.75 },
-          { name: 'SUB-BOSS: PRRSV-X', kind: 'intracellular', hp: 820, speed: 34, reward: 50, color: '#38bdf8', count: 1, spacing: 1.5, isBoss: true },
-          { name: 'FMDV-O', kind: 'naked', hp: 280, speed: 52, reward: 13, color: '#f59e0b', count: 3, spacing: 0.85 },
-          { name: 'FINAL BOSS: ASFV', kind: 'intracellular', hp: 1350, speed: 28, reward: 110, color: '#ef4444', count: 1, spacing: 1.4, isBoss: true, isFinalBoss: true }
-        ])
-      }
-    ]
-  },
-  {
-    id: 'cns',
-    shortTab: '3. สมอง CNS',
-    name: 'Stage 3: CNS Barrier',
-    nameTh: 'ปราการระบบประสาท (10 Waves • บอสเวฟ 5 & 10)',
-    organLabel: 'CNS',
-    expReward: 120,
-    startAtp: 135,
-    starterPadIdx: 1,
-    desktopMap: {
-      path: [
-        { x: 24, y: 200 },
-        { x: 155, y: 200 },
-        { x: 155, y: 85 },
-        { x: 355, y: 85 },
-        { x: 355, y: 315 },
-        { x: 555, y: 315 },
-        { x: 555, y: 110 },
-        { x: 705, y: 110 }
-      ],
-      pads: [
-        { x: 88, y: 115 },
-        { x: 245, y: 185 },
-        { x: 275, y: 285 },
-        { x: 425, y: 205 },
-        { x: 492, y: 205 },
-        { x: 455, y: 105 },
-        { x: 630, y: 200 },
-        { x: 630, y: 295 }
-      ]
-    },
-    mobileMap: {
-      path: [
-        { x: 190, y: 28 },
-        { x: 190, y: 90 },
-        { x: 60, y: 90 },
-        { x: 60, y: 214 },
-        { x: 320, y: 214 },
-        { x: 320, y: 336 },
-        { x: 190, y: 336 },
-        { x: 190, y: 440 }
-      ],
-      pads: [
-        { x: 275, y: 90 },
-        { x: 132, y: 152 },
-        { x: 228, y: 152 },
-        { x: 96, y: 275 },
-        { x: 176, y: 275 },
-        { x: 256, y: 275 },
-        { x: 116, y: 398 },
-        { x: 264, y: 398 }
-      ]
-    },
-    waves: [
-      {
-        hint: 'Wave 1/10: Rabies Virus (ทรงกระสุนปืน วิ่งไว!) สลับกับ PCV2 (Naked Circovirus)',
-        enemies: buildPack([
-          { name: 'Rabies', kind: 'enveloped', hp: 105, speed: 60, reward: 11, color: '#f43f5e', count: 3, spacing: 1.0 },
-          { name: 'PCV2', kind: 'naked', hp: 145, speed: 40, reward: 12, color: '#38bdf8', count: 2, spacing: 1.2 }
-        ])
-      },
-      {
-        hint: 'Wave 2/10: JEV ไข้สมองอักเสบญี่ปุ่น (Enveloped Flavivirus) + FMDV (Naked)',
-        enemies: buildPack([
-          { name: 'JEV', kind: 'enveloped', hp: 130, speed: 54, reward: 11, color: '#fbbf24', count: 3, spacing: 0.95 },
-          { name: 'FMDV', kind: 'naked', hp: 160, speed: 48, reward: 12, color: '#f59e0b', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 3/10: CDV สายพันธุ์ขึ้นสมอง (Enveloped) + IBDV กัมโบโร (Naked Birnavirus)',
-        enemies: buildPack([
-          { name: 'CDV-Neuro', kind: 'enveloped', hp: 155, speed: 56, reward: 11, color: '#fb7185', count: 3, spacing: 0.9 },
-          { name: 'IBDV', kind: 'naked', hp: 185, speed: 44, reward: 13, color: '#38bdf8', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 4/10: SuHV-1 โรคพิษสุนัขบ้าเทียม (แฝงปมประสาท Trigeminal) + Rabies วิ่งด่วน!',
-        enemies: buildPack([
-          { name: 'SuHV-1', kind: 'intracellular', hp: 225, speed: 42, reward: 14, color: '#c084fc', count: 3, spacing: 1.05 },
-          { name: 'Rabies', kind: 'enveloped', hp: 160, speed: 64, reward: 12, color: '#f43f5e', count: 3, spacing: 0.85 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'mid',
-        hint: 'MID-BOSS WAVE 5/10: บอส SuHV-1 Alpha (Aujeszky Neuro-Boss แฝงเซลล์ประสาท) — ใช้ CD8+ T-Cell ยิง!',
-        enemies: buildPack([
-          { name: 'Rabies', kind: 'enveloped', hp: 175, speed: 64, reward: 12, color: '#f43f5e', count: 3, spacing: 0.8 },
-          { name: 'BOSS: SuHV-1', kind: 'intracellular', hp: 820, speed: 33, reward: 55, color: '#a855f7', count: 1, spacing: 1.5, isBoss: true },
-          { name: 'PCV2', kind: 'naked', hp: 215, speed: 43, reward: 13, color: '#38bdf8', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 6/10: West Nile Virus (WNV) + Teschovirus อัมพาตสุกร (Naked Picornavirus!)',
-        enemies: buildPack([
-          { name: 'WNV', kind: 'enveloped', hp: 210, speed: 56, reward: 12, color: '#fbbf24', count: 4, spacing: 0.85 },
-          { name: 'Teschovirus', kind: 'naked', hp: 240, speed: 48, reward: 13, color: '#22d3ee', count: 3, spacing: 0.95 }
-        ])
-      },
-      {
-        hint: 'Wave 7/10: Retroviridae บุก! FeLV & FIV แทรกจีโนมในเซลล์ (ต้องใช้ CD8+ T-Cell กำจัด)',
-        enemies: buildPack([
-          { name: 'FeLV', kind: 'intracellular', hp: 280, speed: 44, reward: 14, color: '#e879f9', count: 3, spacing: 0.95 },
-          { name: 'FIV', kind: 'intracellular', hp: 295, speed: 42, reward: 15, color: '#c084fc', count: 3, spacing: 1.0 }
-        ])
-      },
-      {
-        hint: 'Wave 8/10: Lentivirus (EIAV) ผสานทัพ Naked Capsid (IBDV + PCV2) สุดอึด!',
-        enemies: buildPack([
-          { name: 'EIAV', kind: 'intracellular', hp: 315, speed: 45, reward: 15, color: '#a855f7', count: 3, spacing: 0.95 },
-          { name: 'IBDV', kind: 'naked', hp: 290, speed: 48, reward: 13, color: '#38bdf8', count: 4, spacing: 0.85 }
-        ])
-      },
-      {
-        hint: 'Wave 9/10: พายุไวรัสพิษสุนัขบ้า Rabies ความเร็วสูง + Teschovirus — เตรียมรับบอสคู่ Wave 10!',
-        enemies: buildPack([
-          { name: 'Rabies-Fury', kind: 'enveloped', hp: 255, speed: 68, reward: 13, color: '#f43f5e', count: 5, spacing: 0.72 },
-          { name: 'Teschovirus', kind: 'naked', hp: 310, speed: 50, reward: 14, color: '#22d3ee', count: 3, spacing: 0.85 }
-        ])
-      },
-      {
-        isBossWave: true,
-        bossTier: 'final',
-        hint: 'FINAL BOSS WAVE 10/10: มหาศึกบอสคู่ TITAN RABIES (วิ่งไว) + TITAN FIPV/ASFV บุกสมอง CNS!',
-        enemies: buildPack([
-          { name: 'PCV2', kind: 'naked', hp: 310, speed: 46, reward: 14, color: '#38bdf8', count: 3, spacing: 0.8 },
-          { name: 'BOSS: RABIES TITAN', kind: 'enveloped', hp: 980, speed: 42, reward: 65, color: '#f43f5e', count: 1, spacing: 1.6, isBoss: true },
-          { name: 'SuHV-1', kind: 'intracellular', hp: 340, speed: 45, reward: 15, color: '#c084fc', count: 2, spacing: 0.9 },
-          { name: 'FINAL BOSS: NEURO-FIPV', kind: 'intracellular', hp: 1550, speed: 29, reward: 120, color: '#d946ef', count: 1, spacing: 1.4, isBoss: true, isFinalBoss: true }
-        ])
-      }
-    ]
-  }
-];
 
 function shuffleArray<T>(arr: T[]): T[] {
   const copy = [...arr];
@@ -619,7 +78,31 @@ function shuffleArray<T>(arr: T[]): T[] {
   return copy;
 }
 
-// ── Custom Crisp Vector Icons on Canvas (Works on 100% of Mobile/Desktop OSes) ──
+// Find closest point on any road lane to a tower pad (for Barracks default rally point)
+function findNearestRoadPoint(lanes: Point2D[][], px: number, py: number): Point2D {
+  let best: Point2D = { x: px, y: py };
+  let bestDist = Infinity;
+  for (const lane of lanes) {
+    for (let i = 0; i < lane.length - 1; i++) {
+      const a = lane[i];
+      const b = lane[i + 1];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq));
+      const cx = a.x + dx * t;
+      const cy = a.y + dy * t;
+      const d = Math.hypot(cx - px, cy - py);
+      if (d < bestDist) {
+        bestDist = d;
+        best = { x: cx, y: cy };
+      }
+    }
+  }
+  return best;
+}
+
+// ── Crisp Canvas Vector Icons ─────────────────────────────────────────────────
 function drawTowerVector(
   ctx: CanvasRenderingContext2D,
   type: TowerKey,
@@ -635,7 +118,27 @@ function drawTowerVector(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  if (type === 'alcohol') {
+  if (type === 'barracks') {
+    ctx.beginPath();
+    ctx.moveTo(0, -9);
+    ctx.lineTo(8, -4);
+    ctx.lineTo(6, 6);
+    ctx.lineTo(0, 9);
+    ctx.lineTo(-6, 6);
+    ctx.lineTo(-8, -4);
+    ctx.closePath();
+    ctx.globalAlpha = 0.3;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-3.5, 0);
+    ctx.lineTo(3.5, 0);
+    ctx.moveTo(0, -3.5);
+    ctx.lineTo(0, 3.5);
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  } else if (type === 'alcohol') {
     ctx.beginPath();
     ctx.moveTo(-3, -8);
     ctx.lineTo(3, -8);
@@ -671,23 +174,6 @@ function drawTowerVector(
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 1.6;
     ctx.stroke();
-  } else if (type === 'bcell') {
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.moveTo(0, 8);
-    ctx.lineTo(0, 0);
-    ctx.lineTo(-7, -7);
-    ctx.moveTo(0, 0);
-    ctx.lineTo(7, -7);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(-4, -8);
-    ctx.lineTo(-8, -4);
-    ctx.moveTo(4, -8);
-    ctx.lineTo(8, -4);
-    ctx.lineWidth = 1.8;
-    ctx.strokeStyle = '#a7f3d0';
-    ctx.stroke();
   } else {
     ctx.beginPath();
     ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
@@ -706,101 +192,69 @@ function drawTowerVector(
   ctx.restore();
 }
 
-function drawOrganVector(
-  ctx: CanvasRenderingContext2D,
-  stageId: 'crypts' | 'alveoli' | 'cns',
-  x: number,
-  y: number
-) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.strokeStyle = '#5eead4';
-  ctx.fillStyle = 'rgba(45, 212, 191, 0.35)';
-  ctx.lineWidth = 2;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-
-  if (stageId === 'crypts') {
-    ctx.beginPath();
-    ctx.moveTo(0, 8);
-    ctx.bezierCurveTo(-11, 1, -10, -8, -4, -8);
-    ctx.bezierCurveTo(-1, -8, 0, -5, 0, -4);
-    ctx.bezierCurveTo(0, -5, 1, -8, 4, -8);
-    ctx.bezierCurveTo(10, -8, 11, 1, 0, 8);
-    ctx.fill();
-    ctx.stroke();
-  } else if (stageId === 'alveoli') {
-    ctx.beginPath();
-    ctx.moveTo(0, -9);
-    ctx.lineTo(0, -2);
-    ctx.moveTo(0, -3);
-    ctx.lineTo(-4, 1);
-    ctx.moveTo(0, -3);
-    ctx.lineTo(4, 1);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(-5.5, 2, 4, 6.5, 0.15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(5.5, 2, 4, 6.5, -0.15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  } else {
-    ctx.beginPath();
-    ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    for (let i = 0; i < 6; i++) {
-      const a = (Math.PI / 3) * i;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * 6.5, Math.sin(a) * 6.5);
-      ctx.lineTo(Math.cos(a) * 11, Math.sin(a) * 11);
-      ctx.stroke();
-    }
-  }
-  ctx.restore();
-}
-
 function TowerLucideIcon({ type, className = 'w-4 h-4' }: { type: TowerKey; className?: string }) {
   switch (type) {
+    case 'barracks':
+      return <Users className={`${className} text-sky-400`} />;
     case 'alcohol':
       return <FlaskConical className={`${className} text-cyan-400`} />;
     case 'bleach':
       return <Droplets className={`${className} text-amber-400`} />;
-    case 'bcell':
-      return <Shield className={`${className} text-emerald-400`} />;
-    case 'tcell':
+    case 'immune':
       return <Swords className={`${className} text-purple-400`} />;
   }
 }
 
-function StageLucideIcon({ id, className = 'w-4 h-4' }: { id: StageConfig['id']; className?: string }) {
-  switch (id) {
-    case 'crypts':
-      return <HeartPulse className={`${className} text-rose-400`} />;
-    case 'alveoli':
-      return <Wind className={`${className} text-sky-400`} />;
-    case 'cns':
-      return <Brain className={`${className} text-purple-400`} />;
-  }
-}
-
+// ── Simulation Entity Interfaces ─────────────────────────────────────────────
 interface ActiveTower {
   type: TowerKey;
-  level: number;
+  level: number; // 1..3, or 4 when branch is chosen
+  branch?: BranchKey;
   cooldown: number;
+  stunTimer: number;
   pulse: number;
+  rally?: Point2D;
+}
+
+interface ActiveDefender {
+  id: number;
+  padIdx: number; // -1 for NK Reinforcements, -2 for Hero
+  isHero?: boolean;
+  isReinforcement?: boolean;
+  slotOffset: Point2D;
+  x: number;
+  y: number;
+  targetX: number;
+  targetY: number;
+  hp: number;
+  maxHp: number;
+  atk: number;
+  atkCd: number;
+  respawnTimer: number;
+  lifeTimer?: number; // for temporary NK Reinforcements
+  engagedEnemyId: number | null;
+  color: string;
+  level: number;
+  xp: number;
+  ultCd: number;
 }
 
 interface ActiveEnemy extends EnemySpawn {
   id: number;
+  laneIdx: number;
   maxHp: number;
+  shieldHp: number;
   segIndex: number;
   segT: number;
   x: number;
   y: number;
   slowTimer: number;
+  stunTimer: number;
+  poisonTimer: number;
+  dashTimer: number;
+  skillCd: number;
+  blockedById: number | null;
+  atkCd: number;
 }
 
 interface Projectile {
@@ -808,9 +262,19 @@ interface Projectile {
   y: number;
   target: ActiveEnemy;
   type: TowerKey;
+  branch?: BranchKey;
   dmg: number;
   color: string;
   speed: number;
+}
+
+interface GroundPool {
+  x: number;
+  y: number;
+  r: number;
+  dmgPerSec: number;
+  color: string;
+  life: number;
 }
 
 interface FloatingText {
@@ -829,13 +293,14 @@ interface SplashRing {
   life: number;
 }
 
-export default function BioDefenseTDPage() {
+type CursorMode = 'build' | 'move_hero' | 'move_rally' | 'spell_reinforcements' | 'spell_interferon';
+
+export default function BioDefenseKingdomRushPage() {
   const { user, appUser } = useAuth();
   const myUid = appUser?.uid || user?.uid || '';
 
-  // ── Responsive Portrait (< 768px) vs Landscape (>= 768px) Detector ────────
+  // Responsive Portrait vs Landscape
   const [isMobileView, setIsMobileView] = useState(false);
-
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 767px)');
     const apply = () => setIsMobileView(mq.matches);
@@ -844,54 +309,75 @@ export default function BioDefenseTDPage() {
     return () => mq.removeEventListener('change', apply);
   }, []);
 
-  // ── Pet Guardian Synergy (0 Firestore Reads — computed from AuthContext) ──
+  // Pet Hero Synergy (0 Firestore Reads — from AuthContext)
   const petStats = useMemo(
     () => getEffectivePetStats(appUser?.pet?.stats, appUser?.exp || 0),
     [appUser?.pet?.stats, appUser?.exp]
   );
   const petAtkMultiplier = useMemo(
-    () => 1 + Math.min(0.2, Math.max(0.05, petStats.str * 0.01)),
+    () => 1 + Math.min(0.25, Math.max(0.06, petStats.str * 0.01)),
     [petStats.str]
   );
   const petBonusPercent = Math.round((petAtkMultiplier - 1) * 100);
-  const petDisplayName = appUser?.pet?.nickname || appUser?.pet?.virusName || 'Phage Guardian';
+  const petDisplayName = appUser?.pet?.nickname || appUser?.pet?.virusName || 'Phage Hero';
 
-  // ── Daily EXP Cap (0 extra Firestore Reads on load — derived from appUser) ──
+  // Daily EXP Cap (0 extra Firestore Reads — derived from appUser)
   const capLimit = DAILY_EXP_CAPS['bio-defense'] || 240;
   const todayStr = getTodayDateString();
   const initialEarnedToday = useMemo(() => {
     const rec = (appUser as any)?.dailyGameExp;
-    if (rec && rec.date === todayStr) {
-      return Number(rec['bio-defense']) || 0;
-    }
+    if (rec && rec.date === todayStr) return Number(rec['bio-defense']) || 0;
     return 0;
   }, [appUser, todayStr]);
-
   const [earnedTodayState, setEarnedTodayState] = useState<number | null>(null);
   const earnedToday = earnedTodayState !== null ? earnedTodayState : initialEarnedToday;
   const isCapped = earnedToday >= capLimit;
 
-  // ── Stage & Gameplay UI States ────────────────────────────────────────────
+  // ── Campaign Map, Upgrades & Bestiary States (localStorage — 0 Firestore Ops) ──
+  const [screenMode, setScreenMode] = useState<'map' | 'battle'>('map');
+  const [campaignProgress, setCampaignProgress] = useState<CampaignProgress>(DEFAULT_CAMPAIGN_PROGRESS);
+  const [upgradesOpen, setUpgradesOpen] = useState(false);
+  const [bestiaryOpen, setBestiaryOpen] = useState(false);
   const [stageIdx, setStageIdx] = useState(0);
+  const [difficulty, setDifficulty] = useState<DifficultyMode>('normal');
+
+  useEffect(() => {
+    setCampaignProgress(loadCampaignProgress());
+  }, []);
+
+  const handleUpdateUpgrades = (nextUpgrades: UpgradeTreeState) => {
+    setCampaignProgress((prev) => {
+      const updated = { ...prev, upgrades: nextUpgrades };
+      saveCampaignProgress(updated);
+      return updated;
+    });
+  };
+
+  // ── Battlefield UI States ─────────────────────────────────────────────────
   const stage = STAGES[stageIdx];
   const activeMap = isMobileView ? stage.mobileMap : stage.desktopMap;
   const logicalW = isMobileView ? MOBILE_W : DESKTOP_W;
   const logicalH = isMobileView ? MOBILE_H : DESKTOP_H;
 
-  const [hp, setHp] = useState(10);
+  const [hp, setHp] = useState(stage.maxHp);
   const [atp, setAtp] = useState(stage.startAtp);
   const [score, setScore] = useState(0);
   const [waveIdx, setWaveIdx] = useState(0);
   const [waveActive, setWaveActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [autoWave, setAutoWave] = useState(false);
-  const [clearedStages, setClearedStages] = useState<Record<string, number>>({});
   const [gameSpeed, setGameSpeed] = useState<1 | 2 | 3>(1);
   const [soundOn, setSoundOn] = useState(true);
-  const [selectedBuildType, setSelectedBuildType] = useState<TowerKey>('alcohol');
+  const [selectedBuildType, setSelectedBuildType] = useState<TowerKey>('barracks');
   const [inspectedPadIdx, setInspectedPadIdx] = useState<number | null>(null);
+  const [cursorMode, setCursorMode] = useState<CursorMode>('build');
   const [intelMessage, setIntelMessage] = useState(stage.waves[0].hint);
   const [towerSnapshot, setTowerSnapshot] = useState<(ActiveTower | null)[]>([]);
+  const [heroHud, setHeroHud] = useState({ hp: 220, maxHp: 220, level: 1, dead: false });
+  const [spellCds, setSpellCds] = useState<{ reinforcements: number; interferon: number }>({
+    reinforcements: 0,
+    interferon: 0,
+  });
 
   // Quiz Boost State (Hydration-safe client-only shuffle -> 0 Firestore reads!)
   const [quizBank, setQuizBank] = useState<MasterQuestion[]>(ALL_15_CHAPTER_QUESTIONS);
@@ -899,51 +385,54 @@ export default function BioDefenseTDPage() {
     setQuizBank(
       shuffleArray(ALL_15_CHAPTER_QUESTIONS).map((q) => ({
         ...q,
-        choices: shuffleArray(q.choices)
+        choices: shuffleArray(q.choices),
       }))
     );
-    try {
-      const saved = localStorage.getItem('virusgo_biodefense_cleared');
-      if (saved) setClearedStages(JSON.parse(saved));
-    } catch {
-      // ignore storage errors
-    }
   }, []);
   const [quizCursor, setQuizCursor] = useState(0);
   const [quizOpen, setQuizOpen] = useState(false);
   const [quizCharges, setQuizCharges] = useState(2);
   const [selectedQuizAns, setSelectedQuizAns] = useState<string | null>(null);
 
-  const [endResult, setEndResult] = useState<{ won: boolean; awardedExp: number | null; saving: boolean } | null>(null);
+  const [endResult, setEndResult] = useState<{
+    won: boolean;
+    starsEarned: number;
+    awardedExp: number | null;
+    saving: boolean;
+  } | null>(null);
   const hasSavedRef = useRef(false);
 
-  // ── Quota-Conserving Milestone Live Tracking (Only 3 Phase Buckets across 10 Waves!) ──
-  const wavePhaseBucket = waveIdx >= 9 ? 'final10' : waveIdx >= 4 ? 'mid5to9' : 'early1to4';
+  // Quota-Conserving 3-Phase Live Tracking
   const liveProgressText = useMemo(() => {
-    if (endResult) {
-      return endResult.won ? `พิชิต 10 Waves ${stage.name}!` : `พ่ายแพ้ ${stage.name}`;
-    }
-    if (wavePhaseBucket === 'final10') return `${stage.name} | ศึกไฟนอลบอส Wave 10/10`;
-    if (wavePhaseBucket === 'mid5to9') return `${stage.name} | ช่วงครึ่งหลัง (Wave 5-9/10)`;
-    return `${stage.name} | ช่วงต้นเกม (Wave 1-4/10)`;
-  }, [endResult, stage.name, wavePhaseBucket]);
-
+    if (screenMode === 'map') return 'แผนที่แคมเปญ Bio-Defense Kingdom Rush';
+    if (endResult) return endResult.won ? `พิชิต ${stage.name}!` : `พ่ายแพ้ ${stage.name}`;
+    return waveIdx >= stage.waves.length - 1
+      ? `${stage.name} | ไฟนอลบอส`
+      : waveIdx >= 4
+      ? `${stage.name} | ครึ่งหลัง`
+      : `${stage.name} | ช่วงต้นเกม`;
+  }, [screenMode, endResult, stage.name, stage.waves.length, waveIdx]);
   useLiveTracking('bio-defense', liveProgressText);
 
   // ── Simulation Refs ───────────────────────────────────────────────────────
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const towersRef = useRef<(ActiveTower | null)[]>([]);
+  const defendersRef = useRef<ActiveDefender[]>([]);
   const enemiesRef = useRef<ActiveEnemy[]>([]);
   const spawnQueueRef = useRef<EnemySpawn[]>([]);
   const spawnTimerRef = useRef(0);
   const projectilesRef = useRef<Projectile[]>([]);
+  const poolsRef = useRef<GroundPool[]>([]);
   const floatingTextsRef = useRef<FloatingText[]>([]);
   const splashesRef = useRef<SplashRing[]>([]);
   const animTimeRef = useRef(0);
-  const enemyIdCounterRef = useRef(1);
+  const idCounterRef = useRef(1);
   const lastShotSfxRef = useRef(0);
+  const spellCdRef = useRef({ reinforcements: 0, interferon: 0 });
+  const uiSyncTimerRef = useRef(0);
 
   const stateRef = useRef({
+    screenMode,
     hp,
     atp,
     score,
@@ -956,16 +445,20 @@ export default function BioDefenseTDPage() {
     quizOpen,
     endOpen: !!endResult,
     inspectedPadIdx,
+    cursorMode,
     stage,
+    difficulty,
     isMobileView,
     activeMap,
     logicalW,
     logicalH,
-    petAtkMultiplier
+    petAtkMultiplier,
+    upgrades: campaignProgress.upgrades,
   });
 
   useEffect(() => {
     stateRef.current = {
+      screenMode,
       hp,
       atp,
       score,
@@ -978,14 +471,18 @@ export default function BioDefenseTDPage() {
       quizOpen,
       endOpen: !!endResult,
       inspectedPadIdx,
+      cursorMode,
       stage,
+      difficulty,
       isMobileView,
       activeMap,
       logicalW,
       logicalH,
-      petAtkMultiplier
+      petAtkMultiplier,
+      upgrades: campaignProgress.upgrades,
     };
   }, [
+    screenMode,
     hp,
     atp,
     score,
@@ -998,59 +495,141 @@ export default function BioDefenseTDPage() {
     quizOpen,
     endResult,
     inspectedPadIdx,
+    cursorMode,
     stage,
+    difficulty,
     isMobileView,
     activeMap,
     logicalW,
     logicalH,
-    petAtkMultiplier
+    petAtkMultiplier,
+    campaignProgress.upgrades,
   ]);
 
-  const initStage = useCallback((targetStageIdx: number) => {
-    const st = STAGES[targetStageIdx];
-    const initialTowers: (ActiveTower | null)[] = st.desktopMap.pads.map((_, idx) =>
-      idx === st.starterPadIdx
-        ? { type: 'alcohol', level: 1, cooldown: 0, pulse: 0 }
-        : null
-    );
-    towersRef.current = initialTowers;
-    setTowerSnapshot([...initialTowers]);
-    enemiesRef.current = [];
-    spawnQueueRef.current = [];
-    spawnTimerRef.current = 0;
-    projectilesRef.current = [];
-    floatingTextsRef.current = [];
-    splashesRef.current = [];
+  const spawnBarracksSquad = useCallback(
+    (padIdx: number, rally: Point2D, level: number, branch?: BranchKey) => {
+      // Remove previous squad for this pad
+      defendersRef.current = defendersRef.current.filter((d) => d.padIdx !== padIdx);
+      const upg = stateRef.current.upgrades.barracks || 0;
+      const hpMult = (1 + upg * 0.25) * (branch === 'sentinel' ? 2.0 : 1.0);
+      const atkMult = 1 + (upg >= 3 ? 0.3 : 0);
+      const baseHp = Math.round((85 + (level - 1) * 35) * hpMult);
+      const baseAtk = Math.round((13 + (level - 1) * 6) * atkMult);
+      const offsets: Point2D[] = [
+        { x: -12, y: -6 },
+        { x: 12, y: -6 },
+        { x: 0, y: 11 },
+      ];
+      offsets.forEach((off) => {
+        defendersRef.current.push({
+          id: idCounterRef.current++,
+          padIdx,
+          slotOffset: off,
+          x: rally.x + off.x,
+          y: rally.y + off.y,
+          targetX: rally.x + off.x,
+          targetY: rally.y + off.y,
+          hp: baseHp,
+          maxHp: baseHp,
+          atk: baseAtk,
+          atkCd: 0,
+          respawnTimer: 0,
+          engagedEnemyId: null,
+          color: branch === 'netosis' ? '#2dd4bf' : '#38bdf8',
+          level,
+          xp: 0,
+          ultCd: 0,
+        });
+      });
+    },
+    []
+  );
 
-    // Synchronously update stateRef to prevent any rAF race on reset
-    stateRef.current.hp = 10;
-    stateRef.current.atp = st.startAtp;
-    stateRef.current.score = 0;
-    stateRef.current.waveIdx = 0;
-    stateRef.current.waveActive = false;
-    stateRef.current.isPaused = false;
-    stateRef.current.endOpen = false;
+  const initBattle = useCallback(
+    (targetIdx: number) => {
+      const st = STAGES[targetIdx];
+      const mapGeo = isMobileView ? st.mobileMap : st.desktopMap;
+      const initialTowers: (ActiveTower | null)[] = mapGeo.pads.map((_, idx) =>
+        idx === st.starterPadIdx
+          ? { type: 'alcohol', level: 1, cooldown: 0, stunTimer: 0, pulse: 0 }
+          : null
+      );
+      towersRef.current = initialTowers;
+      setTowerSnapshot([...initialTowers]);
+      enemiesRef.current = [];
+      spawnQueueRef.current = [];
+      spawnTimerRef.current = 0;
+      projectilesRef.current = [];
+      poolsRef.current = [];
+      floatingTextsRef.current = [];
+      splashesRef.current = [];
 
-    setHp(10);
-    setAtp(st.startAtp);
-    setScore(0);
-    setWaveIdx(0);
-    setWaveActive(false);
-    setIsPaused(false);
-    setInspectedPadIdx(null);
-    setQuizCharges(2);
-    setQuizOpen(false);
-    setSelectedQuizAns(null);
-    setEndResult(null);
-    setIntelMessage(st.waves[0].hint);
-    hasSavedRef.current = false;
-  }, []);
+      // Spawn Movable Virus Pet Hero on the battlefield!
+      const heroAtkBoost = (stateRef.current.upgrades.spells >= 3 ? 1.25 : 1.0) * petAtkMultiplier;
+      const heroMaxHp = Math.round(240 + petStats.maxHp * 0.45);
+      const heroAtk = Math.round((26 + petStats.atk * 0.6) * heroAtkBoost);
+      defendersRef.current = [
+        {
+          id: idCounterRef.current++,
+          padIdx: -2,
+          isHero: true,
+          slotOffset: { x: 0, y: 0 },
+          x: mapGeo.heroSpawn.x,
+          y: mapGeo.heroSpawn.y,
+          targetX: mapGeo.heroSpawn.x,
+          targetY: mapGeo.heroSpawn.y,
+          hp: heroMaxHp,
+          maxHp: heroMaxHp,
+          atk: heroAtk,
+          atkCd: 0,
+          respawnTimer: 0,
+          engagedEnemyId: null,
+          color: '#f472b6',
+          level: 1,
+          xp: 0,
+          ultCd: 8,
+        },
+      ];
+      setHeroHud({ hp: heroMaxHp, maxHp: heroMaxHp, level: 1, dead: false });
 
-  useEffect(() => {
-    initStage(stageIdx);
-  }, [stageIdx, initStage]);
+      spellCdRef.current = { reinforcements: 0, interferon: 0 };
+      setSpellCds({ reinforcements: 0, interferon: 0 });
 
-  // ── Single End-of-Game Firestore Reward Handler ───────────────────────────
+      stateRef.current.hp = st.maxHp;
+      stateRef.current.atp = st.startAtp;
+      stateRef.current.score = 0;
+      stateRef.current.waveIdx = 0;
+      stateRef.current.waveActive = false;
+      stateRef.current.isPaused = false;
+      stateRef.current.endOpen = false;
+      stateRef.current.stage = st;
+      stateRef.current.activeMap = mapGeo;
+
+      setHp(st.maxHp);
+      setAtp(st.startAtp);
+      setScore(0);
+      setWaveIdx(0);
+      setWaveActive(false);
+      setIsPaused(false);
+      setInspectedPadIdx(null);
+      setCursorMode('build');
+      setQuizCharges(2);
+      setQuizOpen(false);
+      setSelectedQuizAns(null);
+      setEndResult(null);
+      setIntelMessage(st.waves[0].hint);
+      hasSavedRef.current = false;
+    },
+    [isMobileView, petAtkMultiplier, petStats.atk, petStats.maxHp]
+  );
+
+  const handleLaunchFromMap = () => {
+    if (soundOn) sfx.click();
+    setScreenMode('battle');
+    setTimeout(() => initBattle(stageIdx), 0);
+  };
+
+  // ── Single End-of-Game Firestore Reward Handler (1 Read + 2 Writes max!) ──
   const finalizeGame = useCallback(
     async (won: boolean, finalScore: number, remainingHp: number) => {
       if (hasSavedRef.current) return;
@@ -1062,62 +641,89 @@ export default function BioDefenseTDPage() {
       }
 
       const st = stateRef.current.stage;
-      const reachedWave = stateRef.current.waveIdx; // 0-indexed: >= 5 means Wave 5 Mid-Boss defeated!
+      const isVet = stateRef.current.difficulty === 'veteran';
+      const starsEarned = won ? (remainingHp >= 18 ? 3 : remainingHp >= 12 ? 2 : 1) : 0;
       const totalScoreBonus = finalScore + (won ? remainingHp * 35 : 0);
 
+      // Save stars & best score locally in localStorage (0 Firestore ops!)
       if (won) {
-        setClearedStages((prev) => {
-          const updated = {
+        setCampaignProgress((prev) => {
+          const updated: CampaignProgress = {
             ...prev,
-            [st.id]: Math.max(prev[st.id] || 0, totalScoreBonus)
+            stars: {
+              ...prev.stars,
+              [st.id]: Math.max(prev.stars[st.id] || 0, starsEarned),
+            },
+            bestScores: {
+              ...prev.bestScores,
+              [st.id]: Math.max(prev.bestScores[st.id] || 0, totalScoreBonus),
+            },
           };
-          try {
-            localStorage.setItem('virusgo_biodefense_cleared', JSON.stringify(updated));
-          } catch {
-            // ignore storage errors
-          }
+          saveCampaignProgress(updated);
           return updated;
         });
       }
 
+      const reachedWave = stateRef.current.waveIdx;
+      const baseExp = isVet ? Math.round(st.expReward * 1.25) : st.expReward;
       const intendedExp = won
-        ? st.expReward
+        ? baseExp
         : reachedWave >= 5
-        ? Math.round(st.expReward * 0.45)
+        ? Math.round(baseExp * 0.45)
         : reachedWave >= 2
-        ? Math.round(st.expReward * 0.15)
+        ? Math.round(baseExp * 0.15)
         : 0;
 
       if (!myUid || (finalScore <= 0 && intendedExp <= 0)) {
-        setEndResult({ won, awardedExp: 0, saving: false });
+        setEndResult({ won, starsEarned, awardedExp: 0, saving: false });
         return;
       }
 
-      setEndResult({ won, awardedExp: null, saving: true });
+      setEndResult({ won, starsEarned, awardedExp: null, saving: true });
       try {
         const res = await awardDailyCappedExp(
           myUid,
           'bio-defense',
-          `Bio-Defense TD (${st.name})`,
+          `Bio-Defense KR (${st.name})`,
           totalScoreBonus,
           intendedExp
         );
         setEarnedTodayState((prev) => (prev !== null ? prev : initialEarnedToday) + res.awardedExp);
-        setEndResult({ won, awardedExp: res.awardedExp, saving: false });
+        setEndResult({ won, starsEarned, awardedExp: res.awardedExp, saving: false });
       } catch (err) {
-        console.error('Failed to save Bio-Defense TD reward:', err);
-        setEndResult({ won, awardedExp: 0, saving: false });
+        console.error('Failed to save Bio-Defense KR reward:', err);
+        setEndResult({ won, starsEarned, awardedExp: 0, saving: false });
       }
     },
     [myUid, initialEarnedToday]
   );
 
-  const handleStartWave = () => {
+  // ── Start / Early-Call Wave ───────────────────────────────────────────────
+  const handleStartWave = (isEarlyBonus = false) => {
     if (waveActive || endResult || waveIdx >= stage.waves.length) return;
     if (soundOn) sfx.click();
     const w = stage.waves[waveIdx];
-    spawnQueueRef.current = w.enemies.map((e) => ({ ...e }));
+    const hpMult = difficulty === 'veteran' ? 1.3 : 1.0;
+    spawnQueueRef.current = w.enemies.map((e) => ({
+      ...e,
+      hp: Math.round(e.hp * hpMult),
+    }));
     spawnTimerRef.current = 0;
+
+    if (isEarlyBonus && waveIdx > 0) {
+      stateRef.current.atp += 20;
+      setAtp((p) => p + 20);
+      spellCdRef.current.reinforcements = Math.max(0, spellCdRef.current.reinforcements - 5);
+      spellCdRef.current.interferon = Math.max(0, spellCdRef.current.interferon - 5);
+      floatingTextsRef.current.push({
+        x: logicalW / 2,
+        y: 60,
+        text: '💀 เรียกเวฟไว! +20 ATP & -5s CD',
+        color: '#fbbf24',
+        life: 1.3,
+      });
+    }
+
     stateRef.current.waveActive = true;
     stateRef.current.isPaused = false;
     setWaveActive(true);
@@ -1126,11 +732,21 @@ export default function BioDefenseTDPage() {
     setInspectedPadIdx(null);
   };
 
-  const cycleSpeed = () => {
-    setGameSpeed((s) => (s === 1 ? 2 : s === 2 ? 3 : 1));
+  // ── Active Spells Activation ──────────────────────────────────────────────
+  const activateSpellMode = (spell: SpellKey) => {
+    if (endResult || quizOpen) return;
+    if (spellCdRef.current[spell] > 0) {
+      if (soundOn) sfx.wrong();
+      return;
+    }
+    if (soundOn) sfx.click();
+    setInspectedPadIdx(null);
+    const nextMode: CursorMode =
+      spell === 'reinforcements' ? 'spell_reinforcements' : 'spell_interferon';
+    setCursorMode((m) => (m === nextMode ? 'build' : nextMode));
   };
 
-  // ── Touch-Friendly Hit-Testing on Build Pads ──────────────────────────────
+  // ── Canvas Interaction (Build / Inspect / Move Hero / Move Rally / Cast Spell) ──
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (endResult || quizOpen) return;
     const canvas = canvasRef.current;
@@ -1139,8 +755,138 @@ export default function BioDefenseTDPage() {
     const mx = ((e.clientX - rect.left) / rect.width) * logicalW;
     const my = ((e.clientY - rect.top) / rect.height) * logicalH;
 
-    const hitRadius = isMobileView ? 30 : 27;
+    // 1. Cast Spell: NK Reinforcements
+    if (cursorMode === 'spell_reinforcements') {
+      const cdScale = campaignProgress.upgrades.spells >= 1 ? 0.8 : 1.0;
+      const nkBoost = campaignProgress.upgrades.spells >= 2 ? 1.5 : 1.0;
+      spellCdRef.current.reinforcements = Math.round(15 * cdScale);
+      const offsets: Point2D[] = [
+        { x: -12, y: 0 },
+        { x: 12, y: 0 },
+      ];
+      offsets.forEach((off) => {
+        defendersRef.current.push({
+          id: idCounterRef.current++,
+          padIdx: -1,
+          isReinforcement: true,
+          slotOffset: off,
+          x: mx + off.x,
+          y: my + off.y,
+          targetX: mx + off.x,
+          targetY: my + off.y,
+          hp: Math.round(130 * nkBoost),
+          maxHp: Math.round(130 * nkBoost),
+          atk: Math.round(18 * nkBoost),
+          atkCd: 0,
+          respawnTimer: 0,
+          lifeTimer: 14,
+          engagedEnemyId: null,
+          color: '#34d399',
+          level: 1,
+          xp: 0,
+          ultCd: 0,
+        });
+      });
+      splashesRef.current.push({ x: mx, y: my, r: 10, color: '#34d399', life: 0.35 });
+      floatingTextsRef.current.push({
+        x: mx,
+        y: my - 22,
+        text: '🧫 NK Squad Deployed!',
+        color: '#34d399',
+        life: 1.2,
+      });
+      if (soundOn) sfx.levelUp();
+      setCursorMode('build');
+      return;
+    }
 
+    // 2. Cast Spell: Interferon-α Storm
+    if (cursorMode === 'spell_interferon') {
+      const cdScale = campaignProgress.upgrades.spells >= 1 ? 0.8 : 1.0;
+      const dmgMult = campaignProgress.upgrades.spells >= 3 ? 1.4 : 1.0;
+      spellCdRef.current.interferon = Math.round(42 * cdScale);
+      const stormRadius = 82;
+      const burstDmg = Math.round(240 * dmgMult);
+
+      splashesRef.current.push({ x: mx, y: my, r: 18, color: '#f43f5e', life: 0.45 });
+      splashesRef.current.push({ x: mx - 22, y: my - 12, r: 12, color: '#fbbf24', life: 0.38 });
+      splashesRef.current.push({ x: mx + 22, y: my + 12, r: 12, color: '#fb923c', life: 0.38 });
+      poolsRef.current.push({
+        x: mx,
+        y: my,
+        r: 58,
+        dmgPerSec: Math.round(42 * dmgMult),
+        color: '#f97316',
+        life: 5.0,
+      });
+
+      for (const en of enemiesRef.current) {
+        if (Math.hypot(en.x - mx, en.y - my) <= stormRadius) {
+          en.hp -= burstDmg;
+          en.stunTimer = Math.max(en.stunTimer, 1.0);
+        }
+      }
+      floatingTextsRef.current.push({
+        x: mx,
+        y: my - 28,
+        text: `☄️ INTERFERON STORM -${burstDmg}!`,
+        color: '#fbbf24',
+        life: 1.4,
+      });
+      if (soundOn) sfx.attack();
+      setCursorMode('build');
+      return;
+    }
+
+    // 3. Move Hero Command
+    if (cursorMode === 'move_hero') {
+      const hero = defendersRef.current.find((d) => d.isHero);
+      if (hero) {
+        hero.targetX = Math.min(logicalW - 20, Math.max(20, mx));
+        hero.targetY = Math.min(logicalH - 20, Math.max(20, my));
+        hero.engagedEnemyId = null;
+        splashesRef.current.push({ x: mx, y: my, r: 8, color: '#f472b6', life: 0.3 });
+        if (soundOn) sfx.click();
+      }
+      setCursorMode('build');
+      return;
+    }
+
+    // 4. Move Barracks Rally Point
+    if (cursorMode === 'move_rally' && inspectedPadIdx !== null) {
+      const t = towersRef.current[inspectedPadIdx];
+      const pad = activeMap.pads[inspectedPadIdx];
+      if (t && t.type === 'barracks' && pad) {
+        const maxR = 135;
+        const dist = Math.hypot(mx - pad.x, my - pad.y);
+        const clampedX = dist > maxR ? pad.x + ((mx - pad.x) / dist) * maxR : mx;
+        const clampedY = dist > maxR ? pad.y + ((my - pad.y) / dist) * maxR : my;
+        t.rally = { x: clampedX, y: clampedY };
+        defendersRef.current.forEach((d) => {
+          if (d.padIdx === inspectedPadIdx) {
+            d.targetX = clampedX + d.slotOffset.x;
+            d.targetY = clampedY + d.slotOffset.y;
+            d.engagedEnemyId = null;
+          }
+        });
+        splashesRef.current.push({ x: clampedX, y: clampedY, r: 8, color: '#38bdf8', life: 0.3 });
+        if (soundOn) sfx.click();
+      }
+      setCursorMode('build');
+      return;
+    }
+
+    // 5. Check Hero Direct Tap (select hero move mode)
+    const hero = defendersRef.current.find((d) => d.isHero && d.respawnTimer <= 0);
+    if (hero && Math.hypot(mx - hero.x, my - hero.y) <= 22) {
+      if (soundOn) sfx.click();
+      setCursorMode('move_hero');
+      setInspectedPadIdx(null);
+      return;
+    }
+
+    // 6. Check Tower Pads (Build or Inspect)
+    const hitRadius = isMobileView ? 30 : 27;
     for (let i = 0; i < activeMap.pads.length; i++) {
       const pad = activeMap.pads[i];
       if (Math.hypot(mx - pad.x, my - pad.y) <= hitRadius) {
@@ -1150,22 +896,34 @@ export default function BioDefenseTDPage() {
           setInspectedPadIdx(i);
         } else {
           const def = TOWER_DEFS[selectedBuildType];
-          if (atp >= def.cost) {
+          const discount = selectedBuildType === 'bleach' && campaignProgress.upgrades.bleach >= 3 ? 0.9 : 1.0;
+          const finalCost = Math.round(def.cost * discount);
+          if (atp >= finalCost) {
             if (soundOn) sfx.click();
-            setAtp((prev) => prev - def.cost);
+            stateRef.current.atp -= finalCost;
+            setAtp((prev) => prev - finalCost);
+            const rallyPt =
+              selectedBuildType === 'barracks'
+                ? findNearestRoadPoint(activeMap.lanes, pad.x, pad.y)
+                : undefined;
             towersRef.current[i] = {
               type: selectedBuildType,
               level: 1,
               cooldown: 0,
-              pulse: 1
+              stunTimer: 0,
+              pulse: 1,
+              rally: rallyPt,
             };
+            if (selectedBuildType === 'barracks' && rallyPt) {
+              spawnBarracksSquad(i, rallyPt, 1);
+            }
             setTowerSnapshot([...towersRef.current]);
             floatingTextsRef.current.push({
               x: Math.min(logicalW - 60, Math.max(60, pad.x)),
               y: pad.y - 24,
               text: `สร้าง ${def.shortName}!`,
               color: def.color,
-              life: 1.0
+              life: 1.0,
             });
             setInspectedPadIdx(null);
           } else {
@@ -1173,9 +931,9 @@ export default function BioDefenseTDPage() {
             floatingTextsRef.current.push({
               x: logicalW / 2,
               y: Math.max(40, pad.y - 24),
-              text: 'ATP ไม่พอ! กดคำถาม +60 ATP ด้านบน',
+              text: 'ATP ไม่พอ! กดคำถาม +70 ATP ด้านบน',
               color: '#fb7185',
-              life: 1.3
+              life: 1.3,
             });
           }
         }
@@ -1185,36 +943,65 @@ export default function BioDefenseTDPage() {
     setInspectedPadIdx(null);
   };
 
+  // ── Upgrade Base Level (Lv.1 -> Lv.3) ─────────────────────────────────────
   const handleUpgradeTower = () => {
     if (inspectedPadIdx === null) return;
     const t = towersRef.current[inspectedPadIdx];
     const pad = activeMap.pads[inspectedPadIdx];
-    if (!t || t.level >= MAX_TOWER_LEVEL) return;
+    if (!t || t.level >= MAX_BASE_TOWER_LEVEL) return;
     const def = TOWER_DEFS[t.type];
-    const upgCost = Math.round(def.cost * 0.8 * t.level);
+    const discount = t.type === 'bleach' && campaignProgress.upgrades.bleach >= 3 ? 0.9 : 1.0;
+    const upgCost = Math.round(def.cost * 0.8 * t.level * discount);
     if (atp < upgCost) {
       if (soundOn) sfx.wrong();
-      floatingTextsRef.current.push({
-        x: pad.x,
-        y: pad.y - 24,
-        text: 'ATP ไม่พออัปเกรด!',
-        color: '#fb7185',
-        life: 1.1
-      });
       return;
     }
     if (soundOn) sfx.levelUp();
+    stateRef.current.atp -= upgCost;
     setAtp((prev) => prev - upgCost);
     t.level += 1;
     t.pulse = 1;
+    if (t.type === 'barracks' && t.rally) {
+      spawnBarracksSquad(inspectedPadIdx, t.rally, t.level, t.branch);
+    }
     setTowerSnapshot([...towersRef.current]);
     floatingTextsRef.current.push({
       x: pad.x,
       y: pad.y - 26,
       text: `Lv.${t.level} UP!`,
       color: def.color,
-      life: 1.1
+      life: 1.1,
     });
+  };
+
+  // ── Specialize Tower at Lv.4 (Branch A or Branch B!) ──────────────────────
+  const handleChooseBranch = (branchKey: BranchKey, cost: number, branchName: string, color: string) => {
+    if (inspectedPadIdx === null) return;
+    const t = towersRef.current[inspectedPadIdx];
+    const pad = activeMap.pads[inspectedPadIdx];
+    if (!t || t.level !== MAX_BASE_TOWER_LEVEL || t.branch) return;
+    if (atp < cost) {
+      if (soundOn) sfx.wrong();
+      return;
+    }
+    if (soundOn) sfx.victory();
+    stateRef.current.atp -= cost;
+    setAtp((prev) => prev - cost);
+    t.level = 4;
+    t.branch = branchKey;
+    t.pulse = 1.2;
+    if (t.type === 'barracks' && t.rally) {
+      spawnBarracksSquad(inspectedPadIdx, t.rally, 4, branchKey);
+    }
+    setTowerSnapshot([...towersRef.current]);
+    floatingTextsRef.current.push({
+      x: pad.x,
+      y: pad.y - 28,
+      text: `⭐ ${branchName}!`,
+      color,
+      life: 1.4,
+    });
+    setInspectedPadIdx(null);
   };
 
   const handleSellTower = () => {
@@ -1223,10 +1010,12 @@ export default function BioDefenseTDPage() {
     const pad = activeMap.pads[inspectedPadIdx];
     if (!t) return;
     const def = TOWER_DEFS[t.type];
-    const refund = Math.round(def.cost * 0.6 * t.level);
+    const refund = Math.round(def.cost * 0.65 * t.level);
     if (soundOn) sfx.click();
+    stateRef.current.atp += refund;
     setAtp((prev) => prev + refund);
     towersRef.current[inspectedPadIdx] = null;
+    defendersRef.current = defendersRef.current.filter((d) => d.padIdx !== inspectedPadIdx);
     setTowerSnapshot([...towersRef.current]);
     setInspectedPadIdx(null);
     floatingTextsRef.current.push({
@@ -1234,83 +1023,88 @@ export default function BioDefenseTDPage() {
       y: pad.y - 22,
       text: `+${refund} ATP`,
       color: '#fbbf24',
-      life: 1.0
+      life: 1.0,
     });
   };
 
-  // ── Virology Quiz Boost ───────────────────────────────────────────────────
-  const handleOpenQuiz = () => {
-    if (quizCharges <= 0 || endResult) return;
-    if (soundOn) sfx.click();
-    setSelectedQuizAns(null);
-    setQuizOpen(true);
-  };
-
+  // ── Virology Quiz Boost (+70 ATP & -50% Spell Cooldowns!) ─────────────────
   const currentQuizItem = quizBank[quizCursor % quizBank.length];
-
   const handleSelectQuizChoice = (choice: string) => {
     if (selectedQuizAns !== null) return;
     setSelectedQuizAns(choice);
     setQuizCharges((prev) => Math.max(0, prev - 1));
-
-    const isCorrect = choice === currentQuizItem.answer;
-    if (isCorrect) {
+    if (choice === currentQuizItem.answer) {
       if (soundOn) sfx.correct();
-      setAtp((prev) => prev + 60);
-      setScore((prev) => prev + 30);
+      stateRef.current.atp += 70;
+      stateRef.current.score += 35;
+      setAtp((prev) => prev + 70);
+      setScore((prev) => prev + 35);
+      spellCdRef.current.reinforcements *= 0.5;
+      spellCdRef.current.interferon *= 0.5;
       floatingTextsRef.current.push({
         x: logicalW / 2,
         y: logicalH / 2 - 20,
-        text: '+60 ATP สังเคราะห์สำเร็จ!',
+        text: '+70 ATP & ลดคูลดาวน์สกิล 50%!',
         color: '#10b981',
-        life: 1.5
+        life: 1.5,
       });
-    } else {
-      if (soundOn) sfx.wrong();
+    } else if (soundOn) {
+      sfx.wrong();
     }
   };
 
-  const handleCloseQuiz = () => {
-    if (selectedQuizAns !== null) {
-      setQuizCursor((prev) => prev + 1);
-    }
-    setSelectedQuizAns(null);
-    setQuizOpen(false);
-  };
-
-  // ── Main 60 FPS Simulation & Adaptive Canvas Renderer ─────────────────────
+  // ── Main 60 FPS Kingdom Rush Simulation & Canvas Renderer ─────────────────
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
 
+    const damageEnemy = (en: ActiveEnemy, dmg: number) => {
+      if (en.shieldHp > 0) {
+        const absorbed = Math.min(en.shieldHp, dmg);
+        en.shieldHp -= absorbed;
+        en.hp -= dmg - absorbed;
+      } else {
+        en.hp -= dmg;
+      }
+    };
+
     const applyHit = (proj: Projectile, target: ActiveEnemy, wLimit: number) => {
       const def = TOWER_DEFS[proj.type];
+      const upg = stateRef.current.upgrades;
       let mult = 1.0;
       let tag = '';
 
       if (proj.type === 'alcohol') {
         if (target.kind === 'naked') {
-          mult = 0;
-          tag = 'IMMUNE! (Naked)';
+          if (proj.branch === 'virkon') {
+            mult = 1.05;
+            tag = 'VIRKON-S!';
+          } else {
+            mult = 0;
+            tag = 'IMMUNE! (Naked)';
+          }
         } else if (target.kind === 'enveloped') {
-          mult = 2.5;
-          tag = 'LIPID LYSIS x2.5!';
+          mult = 2.5 * (upg.alcohol >= 3 ? 1.25 : 1.0);
+          if (proj.branch === 'sniper' && Math.random() < 0.15) {
+            mult = 3.5;
+            tag = 'LYSIS CRIT x3.5!';
+          } else {
+            tag = 'LIPID LYSIS!';
+          }
         } else {
-          mult = 0.75;
+          mult = 0.8;
         }
       } else if (proj.type === 'bleach') {
         if (target.kind === 'naked') {
-          mult = 1.45;
-          tag = 'CAPSID OXIDIZED!';
+          mult = 1.55 * (upg.bleach >= 2 ? 1.2 : 1.0);
+          tag = 'OXIDIZED!';
         }
-      } else if (proj.type === 'bcell') {
-        target.slowTimer = target.isBoss ? 1.5 : 2.4;
-      } else if (proj.type === 'tcell') {
-        if (target.kind === 'intracellular') {
-          mult = 2.2;
-          tag = 'CYTOTOXIC x2.2!';
-        } else {
-          mult = 1.3;
+      } else if (proj.type === 'immune') {
+        const slowMult = upg.immune >= 3 ? 1.35 : 1.0;
+        target.slowTimer = (target.isBoss ? 1.6 : 2.6) * slowMult;
+        if (target.kind === 'intracellular' || target.isBoss) {
+          mult = (proj.branch === 'executioner' ? 2.8 : 2.2) * (upg.immune >= 2 ? 1.2 : 1.0);
+          tag = proj.branch === 'executioner' ? 'EXECUTION x2.8!' : 'CYTOTOXIC!';
         }
       }
 
@@ -1323,35 +1117,60 @@ export default function BioDefenseTDPage() {
           y: target.y - 18,
           text: tag,
           color: '#f59e0b',
-          life: 1.05
+          life: 1.0,
         });
         return;
       }
 
-      target.hp -= finalDmg;
+      damageEnemy(target, finalDmg);
       floatingTextsRef.current.push({
         x: clampedX,
         y: target.y - 16,
         text: tag ? `${tag} -${finalDmg}` : `-${finalDmg}`,
-        color: def.color,
-        life: tag ? 0.9 : 0.6
+        color: proj.color,
+        life: tag ? 0.85 : 0.55,
       });
 
+      // IgG Matrix Chain Bounce (hits 2 extra nearby enemies!)
+      if (proj.branch === 'igg') {
+        let bounces = 0;
+        for (const other of enemiesRef.current) {
+          if (other !== target && other.hp > 0 && Math.hypot(other.x - target.x, other.y - target.y) <= 85) {
+            damageEnemy(other, Math.round(finalDmg * 0.7));
+            other.slowTimer = Math.max(other.slowTimer, 3.0);
+            bounces += 1;
+            if (bounces >= 2) break;
+          }
+        }
+      }
+
+      // Bleach Splash + Lv.4 Branch Effects (Oxidizing Pool / Shockwave Stun)
       if (def.splash) {
+        const splashRad =
+          def.splash * (upg.bleach >= 1 ? 1.18 : 1.0) * (proj.branch === 'shockwave' ? 1.3 : 1.0);
         splashesRef.current.push({
           x: target.x,
           y: target.y,
           r: 8,
-          color: def.color,
-          life: 0.28
+          color: proj.color,
+          life: 0.3,
         });
+        if (proj.branch === 'oxidizing') {
+          poolsRef.current.push({
+            x: target.x,
+            y: target.y,
+            r: 42,
+            dmgPerSec: 28,
+            color: '#fb923c',
+            life: 4.0,
+          });
+        }
         for (const other of enemiesRef.current) {
-          if (
-            other !== target &&
-            other.hp > 0 &&
-            Math.hypot(other.x - target.x, other.y - target.y) <= def.splash
-          ) {
-            other.hp -= Math.round(finalDmg * 0.55);
+          if (other.hp > 0 && Math.hypot(other.x - target.x, other.y - target.y) <= splashRad) {
+            if (other !== target) damageEnemy(other, Math.round(finalDmg * 0.58));
+            if (proj.branch === 'shockwave') {
+              other.stunTimer = Math.max(other.stunTimer, other.isBoss ? 0.6 : 1.2);
+            }
           }
         }
       }
@@ -1363,20 +1182,26 @@ export default function BioDefenseTDPage() {
       const st = stateRef.current;
       animTimeRef.current += rawDt;
 
-      const path = st.activeMap.path;
+      if (st.screenMode !== 'battle') {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const lanes = st.activeMap.lanes;
       const pads = st.activeMap.pads;
       const rangeScale = st.isMobileView ? 0.88 : 1.0;
       const speedScale = st.isMobileView ? 0.88 : 1.0;
 
-      for (const e of enemiesRef.current) {
-        const pA = path[e.segIndex] || path[0];
-        const pB = path[Math.min(path.length - 1, e.segIndex + 1)] || pA;
-        e.x = pA.x + (pB.x - pA.x) * e.segT;
-        e.y = pA.y + (pB.y - pA.y) * e.segT;
-      }
-
       if (!st.quizOpen && !st.endOpen && !st.isPaused) {
         const step = rawDt * st.gameSpeed;
+
+        // Tick Spell Cooldowns
+        if (spellCdRef.current.reinforcements > 0) {
+          spellCdRef.current.reinforcements = Math.max(0, spellCdRef.current.reinforcements - step);
+        }
+        if (spellCdRef.current.interferon > 0) {
+          spellCdRef.current.interferon = Math.max(0, spellCdRef.current.interferon - step);
+        }
 
         // 1. Spawn Queue
         if (st.waveActive && spawnQueueRef.current.length > 0) {
@@ -1386,44 +1211,303 @@ export default function BioDefenseTDPage() {
             spawnTimerRef.current >= spawnQueueRef.current[0].delay
           ) {
             const tpl = spawnQueueRef.current.shift()!;
+            const lIdx = Math.min(lanes.length - 1, tpl.laneIdx ?? 0);
+            const lane = lanes[lIdx];
             enemiesRef.current.push({
               ...tpl,
-              id: enemyIdCounterRef.current++,
+              id: idCounterRef.current++,
+              laneIdx: lIdx,
               maxHp: tpl.hp,
+              shieldHp: 0,
               segIndex: 0,
               segT: 0,
-              x: path[0].x,
-              y: path[0].y,
-              slowTimer: 0
+              x: lane[0].x,
+              y: lane[0].y,
+              slowTimer: 0,
+              stunTimer: 0,
+              poisonTimer: 0,
+              dashTimer: 0,
+              skillCd: 7,
+              blockedById: null,
+              atkCd: 0,
             });
           }
         }
 
-        // 2. Move Enemies
-        let currentHpLocal = st.hp;
+        // 2. Ground Chemical/Interferon Pools DoT
+        for (let i = poolsRef.current.length - 1; i >= 0; i--) {
+          const pool = poolsRef.current[i];
+          pool.life -= step;
+          for (const en of enemiesRef.current) {
+            if (en.hp > 0 && Math.hypot(en.x - pool.x, en.y - pool.y) <= pool.r) {
+              damageEnemy(en, pool.dmgPerSec * step);
+            }
+          }
+          if (pool.life <= 0) poolsRef.current.splice(i, 1);
+        }
+
+        // 3. Defenders (Macrophage Barracks, NK Reinforcements & Movable Hero!)
+        for (let i = defendersRef.current.length - 1; i >= 0; i--) {
+          const d = defendersRef.current[i];
+
+          // Temporary NK Reinforcement lifetime
+          if (d.lifeTimer !== undefined) {
+            d.lifeTimer -= step;
+            if (d.lifeTimer <= 0) {
+              defendersRef.current.splice(i, 1);
+              continue;
+            }
+          }
+
+          // Respawn handling
+          if (d.respawnTimer > 0) {
+            d.respawnTimer -= step;
+            if (d.respawnTimer <= 0) {
+              d.hp = d.maxHp;
+              d.engagedEnemyId = null;
+            }
+            continue;
+          }
+
+          // Hero Ultimate (Cytokine Nova every 16s when enemies nearby)
+          if (d.isHero) {
+            if (d.ultCd > 0) d.ultCd -= step;
+            if (d.ultCd <= 0) {
+              const nearEnemies = enemiesRef.current.filter(
+                (en) => en.hp > 0 && Math.hypot(en.x - d.x, en.y - d.y) <= 95
+              );
+              if (nearEnemies.length > 0) {
+                d.ultCd = 16;
+                const novaDmg = Math.round(d.atk * 3.2);
+                nearEnemies.forEach((en) => damageEnemy(en, novaDmg));
+                splashesRef.current.push({ x: d.x, y: d.y, r: 14, color: '#f472b6', life: 0.4 });
+                floatingTextsRef.current.push({
+                  x: d.x,
+                  y: d.y - 24,
+                  text: `⚡ CYTOKINE NOVA -${novaDmg}!`,
+                  color: '#f472b6',
+                  life: 1.2,
+                });
+              }
+            }
+          }
+
+          // Validate engaged enemy
+          let targetEn = d.engagedEnemyId
+            ? enemiesRef.current.find((en) => en.id === d.engagedEnemyId && en.hp > 0) || null
+            : null;
+          if (!targetEn) {
+            d.engagedEnemyId = null;
+            // Find unblocked enemy near defender/rally
+            const aggroRange = d.isHero ? 72 : 52;
+            targetEn =
+              enemiesRef.current.find(
+                (en) =>
+                  en.hp > 0 &&
+                  (en.blockedById === null || en.blockedById === d.id) &&
+                  Math.hypot(en.x - d.targetX, en.y - d.targetY) <= aggroRange
+              ) || null;
+            if (targetEn) {
+              d.engagedEnemyId = targetEn.id;
+              targetEn.blockedById = d.id;
+            }
+          }
+
+          if (targetEn) {
+            const dist = Math.hypot(targetEn.x - d.x, targetEn.y - d.y);
+            if (dist > 18) {
+              const mv = (d.isHero ? 95 : 70) * step;
+              d.x += ((targetEn.x - d.x) / dist) * mv;
+              d.y += ((targetEn.y - d.y) / dist) * mv;
+            } else {
+              d.atkCd -= step;
+              if (d.atkCd <= 0) {
+                d.atkCd = d.isHero ? 0.72 : 0.9;
+                damageEnemy(targetEn, d.atk);
+                // NETosis branch roots & poisons!
+                const parentTower = d.padIdx >= 0 ? towersRef.current[d.padIdx] : null;
+                if (parentTower?.branch === 'netosis') {
+                  targetEn.slowTimer = Math.max(targetEn.slowTimer, 2.0);
+                  targetEn.poisonTimer = 3.0;
+                }
+              }
+            }
+          } else {
+            // Walk back to rally/target position & regenerate HP
+            const dist = Math.hypot(d.targetX - d.x, d.targetY - d.y);
+            if (dist > 3) {
+              const mv = (d.isHero ? 115 : 75) * step;
+              d.x += ((d.targetX - d.x) / dist) * Math.min(mv, dist);
+              d.y += ((d.targetY - d.y) / dist) * Math.min(mv, dist);
+            } else if (d.hp < d.maxHp) {
+              const regenRate = d.isHero ? 18 : 12;
+              d.hp = Math.min(d.maxHp, d.hp + regenRate * step);
+            }
+          }
+        }
+
+        // 4. Move & Process Enemies (Including Blocking Combat & Boss Skills!)
+        let currentHpLocal = stateRef.current.hp;
         let gainedAtp = 0;
         let gainedScore = 0;
+        const newlySummoned: ActiveEnemy[] = [];
 
         for (let i = enemiesRef.current.length - 1; i >= 0; i--) {
           const e = enemiesRef.current[i];
+
+          // Poison DoT
+          if (e.poisonTimer > 0) {
+            e.poisonTimer -= step;
+            damageEnemy(e, 18 * step);
+          }
+
           if (e.hp <= 0) {
             gainedAtp += e.reward;
-            gainedScore += e.isFinalBoss ? 250 : e.isBoss ? 140 : 20;
+            gainedScore += e.isFinalBoss ? 300 : e.isBoss ? 160 : 22;
+            // Hero gains XP for kills
+            const hero = defendersRef.current.find((d) => d.isHero);
+            if (hero && hero.level < 10) {
+              hero.xp += e.isBoss ? 60 : 12;
+              if (hero.xp >= hero.level * 50) {
+                hero.xp = 0;
+                hero.level += 1;
+                hero.maxHp += 35;
+                hero.hp = hero.maxHp;
+                hero.atk += 5;
+                floatingTextsRef.current.push({
+                  x: hero.x,
+                  y: hero.y - 24,
+                  text: `🦸 HERO Lv.${hero.level}!`,
+                  color: '#f472b6',
+                  life: 1.2,
+                });
+              }
+            }
             floatingTextsRef.current.push({
               x: Math.min(st.logicalW - 45, Math.max(45, e.x)),
               y: e.y,
               text: `+${e.reward} ATP`,
               color: '#fbbf24',
-              life: 0.85
+              life: 0.8,
             });
             enemiesRef.current.splice(i, 1);
             continue;
           }
 
-          if (e.slowTimer > 0) e.slowTimer -= step;
-          let remDist = e.speed * speedScale * (e.slowTimer > 0 ? 0.55 : 1) * step;
+          // Boss Active Skills (every 11s)
+          if (e.isBoss && e.bossSkill) {
+            e.skillCd -= step;
+            if (e.skillCd <= 0) {
+              e.skillCd = 11;
+              if (e.bossSkill === 'stun_towers') {
+                pads.forEach((pad, pIdx) => {
+                  const tw = towersRef.current[pIdx];
+                  if (tw && Math.hypot(pad.x - e.x, pad.y - e.y) <= 135) {
+                    tw.stunTimer = 2.2;
+                  }
+                });
+                splashesRef.current.push({ x: e.x, y: e.y, r: 22, color: '#38bdf8', life: 0.4 });
+                floatingTextsRef.current.push({
+                  x: e.x,
+                  y: e.y - 30,
+                  text: '⚡ BOSS STUN WAVE!',
+                  color: '#38bdf8',
+                  life: 1.3,
+                });
+              } else if (e.bossSkill === 'shield_barrier') {
+                e.shieldHp = 220;
+                floatingTextsRef.current.push({
+                  x: e.x,
+                  y: e.y - 30,
+                  text: '🛡️ IMMUNE BARRIER +220!',
+                  color: '#c084fc',
+                  life: 1.3,
+                });
+              } else if (e.bossSkill === 'dash_fury') {
+                e.dashTimer = 2.5;
+                floatingTextsRef.current.push({
+                  x: e.x,
+                  y: e.y - 30,
+                  text: '🔥 RABIES FURY DASH!',
+                  color: '#fb7185',
+                  life: 1.3,
+                });
+              } else if (e.bossSkill === 'summon_adds') {
+                for (let k = 0; k < 2; k++) {
+                  newlySummoned.push({
+                    name: 'Minion',
+                    kind: 'intracellular',
+                    hp: Math.round(e.maxHp * 0.12),
+                    maxHp: Math.round(e.maxHp * 0.12),
+                    shieldHp: 0,
+                    speed: 48,
+                    reward: 8,
+                    color: '#fb7185',
+                    delay: 0,
+                    id: idCounterRef.current++,
+                    laneIdx: e.laneIdx,
+                    segIndex: e.segIndex,
+                    segT: Math.max(0, e.segT - 0.05 * (k + 1)),
+                    x: e.x,
+                    y: e.y,
+                    slowTimer: 0,
+                    stunTimer: 0,
+                    poisonTimer: 0,
+                    dashTimer: 0,
+                    skillCd: 99,
+                    blockedById: null,
+                    atkCd: 0,
+                  });
+                }
+                floatingTextsRef.current.push({
+                  x: e.x,
+                  y: e.y - 30,
+                  text: '🧬 SUMMON VIRIONS!',
+                  color: '#ef4444',
+                  life: 1.3,
+                });
+              }
+            }
+          }
 
+          if (e.slowTimer > 0) e.slowTimer -= step;
+          if (e.stunTimer > 0) e.stunTimer -= step;
+          if (e.dashTimer > 0) e.dashTimer -= step;
+
+          // Check if blocked by a living defender
+          const blocker = e.blockedById
+            ? defendersRef.current.find((d) => d.id === e.blockedById && d.respawnTimer <= 0) || null
+            : null;
+          if (!blocker) e.blockedById = null;
+
+          if (e.stunTimer > 0) continue;
+
+          if (blocker && Math.hypot(blocker.x - e.x, blocker.y - e.y) <= 26) {
+            // Melee fight with blocker!
+            e.atkCd -= step;
+            if (e.atkCd <= 0) {
+              e.atkCd = 1.05;
+              const parentT = blocker.padIdx >= 0 ? towersRef.current[blocker.padIdx] : null;
+              const dmgRed = parentT?.branch === 'sentinel' && e.isBoss ? 0.6 : 1.0;
+              const eDmg = Math.round((e.isFinalBoss ? 48 : e.isBoss ? 30 : 14) * dmgRed);
+              blocker.hp -= eDmg;
+              if (blocker.hp <= 0) {
+                const respawnScale = st.upgrades.barracks >= 2 ? 0.75 : 1.0;
+                blocker.respawnTimer = blocker.isHero ? 12 : Math.round(9 * respawnScale);
+                blocker.engagedEnemyId = null;
+                e.blockedById = null;
+              }
+            }
+            continue;
+          }
+
+          // Advance along its lane
+          const path = lanes[e.laneIdx] || lanes[0];
+          const dashMult = e.dashTimer > 0 ? 1.85 : 1.0;
+          const slowMult = e.slowTimer > 0 ? 0.52 : 1.0;
+          let remDist = e.speed * speedScale * slowMult * dashMult * step;
           let reachedOrgan = false;
+
           while (remDist > 0 && e.segIndex < path.length - 1) {
             const pA = path[e.segIndex];
             const pB = path[e.segIndex + 1];
@@ -1445,7 +1529,7 @@ export default function BioDefenseTDPage() {
           }
 
           if (reachedOrgan) {
-            const hpLoss = e.isFinalBoss ? 5 : e.isBoss ? 3 : 1;
+            const hpLoss = e.isFinalBoss ? 8 : e.isBoss ? 4 : 1;
             currentHpLocal = Math.max(0, currentHpLocal - hpLoss);
             if (st.soundOn) sfx.damage();
             const goalPt = path[path.length - 1];
@@ -1454,7 +1538,7 @@ export default function BioDefenseTDPage() {
               y: goalPt.y - 28,
               text: `-${hpLoss} HP ติดเชื้อ!`,
               color: '#ef4444',
-              life: 1.2
+              life: 1.2,
             });
             enemiesRef.current.splice(i, 1);
           } else {
@@ -1465,6 +1549,10 @@ export default function BioDefenseTDPage() {
           }
         }
 
+        if (newlySummoned.length > 0) {
+          enemiesRef.current.push(...newlySummoned);
+        }
+
         if (gainedAtp > 0) {
           stateRef.current.atp += gainedAtp;
           setAtp((prev) => prev + gainedAtp);
@@ -1473,7 +1561,7 @@ export default function BioDefenseTDPage() {
           stateRef.current.score += gainedScore;
           setScore((prev) => prev + gainedScore);
         }
-        if (currentHpLocal !== st.hp) {
+        if (currentHpLocal !== stateRef.current.hp) {
           stateRef.current.hp = currentHpLocal;
           setHp(currentHpLocal);
           if (currentHpLocal <= 0) {
@@ -1484,7 +1572,7 @@ export default function BioDefenseTDPage() {
           }
         }
 
-        // 3. Wave Completion Check
+        // 5. Wave Completion Check
         if (
           currentHpLocal > 0 &&
           stateRef.current.waveActive &&
@@ -1498,52 +1586,55 @@ export default function BioDefenseTDPage() {
           if (nextW >= st.stage.waves.length) {
             stateRef.current.endOpen = true;
             setWaveActive(false);
-            finalizeGame(true, stateRef.current.score + 200, currentHpLocal);
+            finalizeGame(true, stateRef.current.score + 250, currentHpLocal);
           } else {
             if (st.soundOn) {
               if (clearedWaveNum === 5) sfx.levelUp();
               else sfx.correct();
             }
-            const waveBonusAtp = clearedWaveNum === 5 ? 50 : 22;
+            const waveBonusAtp = clearedWaveNum === 5 ? 60 : 28;
             const nextWaveObj = st.stage.waves[nextW];
-            const nextIsBoss = nextWaveObj.isBossWave;
             stateRef.current.waveIdx = nextW;
             stateRef.current.atp += waveBonusAtp;
             setWaveIdx(nextW);
             setAtp((prev) => prev + waveBonusAtp);
-            setQuizCharges((prev) => (nextIsBoss ? 2 : Math.min(2, prev + 1)));
+            setQuizCharges((prev) => (nextWaveObj.isBossWave ? 2 : Math.min(2, prev + 1)));
 
             if (stateRef.current.autoWave) {
-              spawnQueueRef.current = nextWaveObj.enemies.map((e) => ({ ...e }));
+              const hpMult = stateRef.current.difficulty === 'veteran' ? 1.3 : 1.0;
+              spawnQueueRef.current = nextWaveObj.enemies.map((e) => ({
+                ...e,
+                hp: Math.round(e.hp * hpMult),
+              }));
               spawnTimerRef.current = 0;
               stateRef.current.waveActive = true;
               setWaveActive(true);
-              setIntelMessage(
-                clearedWaveNum === 5
-                  ? `ปราบบอส Wave 5 สำเร็จ! (+${waveBonusAtp} ATP) • Auto-Wave: ${nextWaveObj.hint}`
-                  : `ผ่าน Wave ${clearedWaveNum}/10 (+${waveBonusAtp} ATP) • Auto-Wave: ${nextWaveObj.hint}`
-              );
+              setIntelMessage(`ผ่าน Wave ${clearedWaveNum} (+${waveBonusAtp} ATP) • Auto: ${nextWaveObj.hint}`);
             } else {
               setWaveActive(false);
-              setIntelMessage(
-                clearedWaveNum === 5
-                  ? `ปราบบอส Wave 5 สำเร็จ! (+${waveBonusAtp} ATP) • ถัดไป: ${nextWaveObj.hint}`
-                  : `ผ่าน Wave ${clearedWaveNum}/10 (+${waveBonusAtp} ATP) • ${nextWaveObj.hint}`
-              );
+              setIntelMessage(`ผ่าน Wave ${clearedWaveNum} (+${waveBonusAtp} ATP) • ${nextWaveObj.hint}`);
             }
           }
         }
 
-        // 4. Towers Firing
+        // 6. Ranged Towers Firing
         pads.forEach((pad, idx) => {
           const t = towersRef.current[idx];
-          if (!t) return;
+          if (!t || t.type === 'barracks') return;
+          if (t.stunTimer > 0) {
+            t.stunTimer -= step;
+            return;
+          }
           const def = TOWER_DEFS[t.type];
           if (t.cooldown > 0) t.cooldown -= step;
           if (t.pulse > 0) t.pulse = Math.max(0, t.pulse - step * 3);
 
           if (t.cooldown <= 0 && enemiesRef.current.length > 0) {
-            const effRange = (def.range + (t.level - 1) * 11) * rangeScale;
+            const rangeBonus =
+              (t.type === 'alcohol' && st.upgrades.alcohol >= 1 ? 1.12 : 1.0) *
+              (t.type === 'immune' && st.upgrades.immune >= 1 ? 1.12 : 1.0) *
+              (t.branch === 'sniper' ? 1.35 : 1.0);
+            const effRange = (def.range + (t.level - 1) * 12) * rangeScale * rangeBonus;
             let best: ActiveEnemy | null = null;
             let bestPriority = -Infinity;
 
@@ -1552,9 +1643,9 @@ export default function BioDefenseTDPage() {
               if (d <= effRange) {
                 let prio = (e.segIndex + e.segT) * 1000;
                 if (t.type === 'alcohol' && e.kind === 'enveloped') prio += 5000;
-                if (t.type === 'alcohol' && e.kind === 'naked') prio -= 5000;
+                if (t.type === 'alcohol' && e.kind === 'naked' && t.branch !== 'virkon') prio -= 5000;
                 if (t.type === 'bleach' && e.kind === 'naked') prio += 3000;
-                if (t.type === 'tcell' && (e.kind === 'intracellular' || e.isBoss)) prio += 5000;
+                if (t.type === 'immune' && (e.kind === 'intracellular' || e.isBoss)) prio += 5000;
                 if (prio > bestPriority) {
                   bestPriority = prio;
                   best = e;
@@ -1563,29 +1654,34 @@ export default function BioDefenseTDPage() {
             }
 
             if (best) {
-              t.cooldown = def.fireRate / (1 + (t.level - 1) * 0.15);
+              const rateBoost =
+                (t.type === 'alcohol' && st.upgrades.alcohol >= 2 ? 1.15 : 1.0) *
+                (t.branch === 'virkon' ? 1.2 : 1.0);
+              t.cooldown = def.fireRate / ((1 + (t.level - 1) * 0.16) * rateBoost);
               t.pulse = 1;
               if (st.soundOn && now - lastShotSfxRef.current > 240) {
                 sfx.attack();
                 lastShotSfxRef.current = now;
               }
               const effDmg = Math.round(
-                def.dmg * (1 + (t.level - 1) * 0.42) * st.petAtkMultiplier
+                def.dmg * (1 + (t.level - 1) * 0.45) * st.petAtkMultiplier
               );
+              const branchMeta = def.branches.find((b) => b.key === t.branch);
               projectilesRef.current.push({
                 x: pad.x,
                 y: pad.y,
                 target: best,
                 type: t.type,
+                branch: t.branch,
                 dmg: effDmg,
-                color: def.color,
-                speed: 370 * speedScale
+                color: branchMeta?.color || def.color,
+                speed: 380 * speedScale,
               });
             }
           }
         });
 
-        // 5. Projectiles
+        // 7. Projectiles
         for (let i = projectilesRef.current.length - 1; i >= 0; i--) {
           const p = projectilesRef.current[i];
           if (!p.target || p.target.hp <= 0) {
@@ -1604,12 +1700,31 @@ export default function BioDefenseTDPage() {
             p.y += (dy / dist) * move;
           }
         }
+
+        // Throttled HUD sync (every 200ms) for Spell CDs & Hero HP
+        uiSyncTimerRef.current += rawDt;
+        if (uiSyncTimerRef.current >= 0.2) {
+          uiSyncTimerRef.current = 0;
+          setSpellCds({
+            reinforcements: Math.ceil(spellCdRef.current.reinforcements),
+            interferon: Math.ceil(spellCdRef.current.interferon),
+          });
+          const hero = defendersRef.current.find((d) => d.isHero);
+          if (hero) {
+            setHeroHud({
+              hp: Math.max(0, Math.round(hero.hp)),
+              maxHp: hero.maxHp,
+              level: hero.level,
+              dead: hero.respawnTimer > 0,
+            });
+          }
+        }
       }
 
-      // 6. Particles & Floating Combat Text
+      // Particles & Floating Combat Texts
       for (let i = splashesRef.current.length - 1; i >= 0; i--) {
         splashesRef.current[i].life -= rawDt;
-        splashesRef.current[i].r += rawDt * 120;
+        splashesRef.current[i].r += rawDt * 125;
         if (splashesRef.current[i].life <= 0) splashesRef.current.splice(i, 1);
       }
       for (let i = floatingTextsRef.current.length - 1; i >= 0; i--) {
@@ -1618,7 +1733,7 @@ export default function BioDefenseTDPage() {
         if (floatingTextsRef.current[i].life <= 0) floatingTextsRef.current.splice(i, 1);
       }
 
-      // 7. Render Adaptive Canvas
+      // ── 8. RENDER ADAPTIVE CANVAS ─────────────────────────────────────────
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext('2d');
@@ -1642,134 +1757,137 @@ export default function BioDefenseTDPage() {
           // Bio Grid
           ctx.strokeStyle = isBossWaveNow
             ? 'rgba(244, 63, 94, 0.08)'
-            : 'rgba(34, 211, 238, 0.065)';
+            : 'rgba(34, 211, 238, 0.06)';
           ctx.lineWidth = 1;
-          const gridStep = st.isMobileView ? 32 : 38;
-          for (let x = 0; x < st.logicalW; x += gridStep) {
+          for (let x = 0; x < st.logicalW; x += 36) {
             ctx.beginPath();
             ctx.moveTo(x, 0);
             ctx.lineTo(x, st.logicalH);
             ctx.stroke();
           }
-          for (let y = 0; y < st.logicalH; y += gridStep) {
+          for (let y = 0; y < st.logicalH; y += 36) {
             ctx.beginPath();
             ctx.moveTo(0, y);
             ctx.lineTo(st.logicalW, y);
             ctx.stroke();
           }
 
-          // Vascular / Mucosal Pathway
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.beginPath();
-          path.forEach((pt, idx) => (idx === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y)));
-          ctx.lineWidth = st.isMobileView ? 30 : 34;
-          ctx.strokeStyle = 'rgba(244, 63, 94, 0.18)';
-          ctx.stroke();
+          // Draw ALL Lanes (1 or 2 pathways!)
+          lanes.forEach((path) => {
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            path.forEach((pt, idx) => (idx === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y)));
+            ctx.lineWidth = st.isMobileView ? 28 : 34;
+            ctx.strokeStyle = 'rgba(244, 63, 94, 0.18)';
+            ctx.stroke();
 
-          ctx.lineWidth = 2;
-          ctx.setLineDash([8, 8]);
-          ctx.lineDashOffset = -animTimeRef.current * 30;
-          ctx.strokeStyle = 'rgba(251, 113, 133, 0.5)';
-          ctx.stroke();
-          ctx.setLineDash([]);
+            ctx.lineWidth = 2;
+            ctx.setLineDash([8, 8]);
+            ctx.lineDashOffset = -animTimeRef.current * 30;
+            ctx.strokeStyle = 'rgba(251, 113, 133, 0.5)';
+            ctx.stroke();
+            ctx.setLineDash([]);
 
-          // Spawn Portal Node
-          const spawn = path[0];
-          ctx.beginPath();
-          ctx.arc(spawn.x, spawn.y, 13, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
-          ctx.fill();
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = '#fb7185';
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(spawn.x, spawn.y, 4.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#fda4af';
-          ctx.fill();
+            // Spawn Portal
+            const sp = path[0];
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, 12, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(244, 63, 94, 0.25)';
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#fb7185';
+            ctx.stroke();
+          });
 
-          ctx.font = 'bold 12px sans-serif';
-          ctx.fillStyle = '#fda4af';
-          if (st.isMobileView) {
-            ctx.textAlign = spawn.x > 250 ? 'right' : spawn.x < 130 ? 'left' : 'center';
-            const labelX = spawn.x > 250 ? spawn.x - 18 : spawn.x < 130 ? spawn.x + 18 : spawn.x;
-            const labelY = spawn.x >= 130 && spawn.x <= 250 ? spawn.y - 17 : spawn.y + 4;
-            ctx.fillText('ทางเข้าเชื้อ', labelX, labelY);
-          } else {
-            ctx.textAlign = 'left';
-            ctx.fillText('ทางเข้าเชื้อ', spawn.x - 10, spawn.y - 20);
-          }
-
-          // Target Organ Node
-          const goal = path[path.length - 1];
-          const organX = st.isMobileView ? goal.x : goal.x + 12;
+          // Organ Goal Node (end of lane 0)
+          const goal = lanes[0][lanes[0].length - 1];
+          const organX = st.isMobileView ? goal.x : goal.x + 10;
           const organY = st.isMobileView ? goal.y + 8 : goal.y;
-
           ctx.beginPath();
           ctx.arc(organX, organY, 22, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
           ctx.fill();
           ctx.lineWidth = 2.5;
           ctx.strokeStyle = '#2dd4bf';
           ctx.stroke();
-
-          drawOrganVector(ctx, st.stage.id, organX, organY);
-
-          ctx.font = 'bold 12px sans-serif';
+          ctx.font = 'bold 11px sans-serif';
           ctx.textAlign = 'center';
+          ctx.fillStyle = '#5eead4';
+          ctx.fillText(st.stage.organLabel, organX, organY + 3);
           ctx.fillStyle = '#f1f5f9';
-          ctx.fillText(
-            `${st.stage.organLabel} (${st.hp}/10)`,
-            Math.min(st.logicalW - 46, Math.max(46, organX)),
-            organY + 35
-          );
+          ctx.fillText(`${st.hp}/${st.stage.maxHp}`, organX, organY + 34);
 
-          // Tactical Build Pads & Towers
+          // Ground Pools (Oxidizing / Interferon)
+          for (const pool of poolsRef.current) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(pool.x, pool.y, pool.r, 0, Math.PI * 2);
+            ctx.fillStyle = `${pool.color}30`;
+            ctx.fill();
+            ctx.strokeStyle = pool.color;
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 4]);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Pads & Towers
           pads.forEach((pad, idx) => {
             const t = towersRef.current[idx];
             const isInspected = st.inspectedPadIdx === idx;
             if (t) {
               const def = TOWER_DEFS[t.type];
-              const effRange = (def.range + (t.level - 1) * 11) * rangeScale;
+              const branchMeta = def.branches.find((b) => b.key === t.branch);
+              const tColor = branchMeta?.color || def.color;
+              const effRange = (def.range + (t.level - 1) * 12) * rangeScale;
+
               if (isInspected) {
                 ctx.beginPath();
                 ctx.arc(pad.x, pad.y, effRange, 0, Math.PI * 2);
-                ctx.fillStyle = `${def.color}20`;
+                ctx.fillStyle = `${tColor}1e`;
                 ctx.fill();
-                ctx.strokeStyle = def.color;
+                ctx.strokeStyle = tColor;
                 ctx.lineWidth = 1.6;
                 ctx.stroke();
+                if (t.type === 'barracks' && t.rally) {
+                  ctx.beginPath();
+                  ctx.arc(t.rally.x, t.rally.y, 12, 0, Math.PI * 2);
+                  ctx.strokeStyle = '#38bdf8';
+                  ctx.setLineDash([3, 3]);
+                  ctx.stroke();
+                  ctx.setLineDash([]);
+                }
               }
 
-              const rad = 21 + t.pulse * 3.5;
+              const rad = 21 + t.pulse * 3;
               ctx.beginPath();
               ctx.arc(pad.x, pad.y, rad, 0, Math.PI * 2);
               ctx.fillStyle = '#0f172a';
               ctx.fill();
-              ctx.lineWidth = t.level >= 4 ? 3.2 : 2.5;
-              ctx.strokeStyle = def.color;
+              ctx.lineWidth = t.branch ? 3.4 : 2.4;
+              ctx.strokeStyle = t.stunTimer > 0 ? '#64748b' : tColor;
               ctx.stroke();
 
-              drawTowerVector(ctx, t.type, pad.x, pad.y, def.color);
+              drawTowerVector(ctx, t.type, pad.x, pad.y, t.stunTimer > 0 ? '#94a3b8' : tColor);
 
-              ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
-              ctx.fillRect(pad.x - 17, pad.y + 16, 34, 14);
-              ctx.font = 'bold 11px sans-serif';
+              ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+              ctx.fillRect(pad.x - 19, pad.y + 16, 38, 14);
+              ctx.font = 'bold 10px sans-serif';
               ctx.textAlign = 'center';
-              ctx.fillStyle = t.level >= MAX_TOWER_LEVEL ? '#fbbf24' : def.color;
-              ctx.fillText(t.level >= MAX_TOWER_LEVEL ? 'MAX' : `Lv.${t.level}`, pad.x, pad.y + 26.5);
+              ctx.fillStyle = t.branch ? '#fbbf24' : tColor;
+              ctx.fillText(t.branch ? '★MAX' : `Lv.${t.level}`, pad.x, pad.y + 26);
             } else {
               const pulse = 0.55 + Math.sin(animTimeRef.current * 3.2 + idx) * 0.28;
               ctx.beginPath();
               ctx.arc(pad.x, pad.y, 20, 0, Math.PI * 2);
-              ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
               ctx.fill();
               ctx.setLineDash([4, 3]);
               ctx.lineWidth = 2;
               ctx.strokeStyle = `rgba(45, 212, 191, ${pulse})`;
               ctx.stroke();
               ctx.setLineDash([]);
-
               ctx.font = 'bold 18px sans-serif';
               ctx.textAlign = 'center';
               ctx.fillStyle = '#5eead4';
@@ -1777,18 +1895,56 @@ export default function BioDefenseTDPage() {
             }
           });
 
-          // Draw Viruses (with Boss Aura & Vector Crown for Wave 5 & Wave 10 Bosses!)
+          // Draw Defenders (Macrophages, NK Squad & Movable Virus Pet Hero!)
+          for (const d of defendersRef.current) {
+            if (d.respawnTimer > 0) continue;
+            ctx.save();
+            ctx.translate(d.x, d.y);
+            const r = d.isHero ? 14 : 8.5;
+
+            if (d.isHero) {
+              ctx.beginPath();
+              ctx.arc(0, 0, r + 5 + Math.sin(animTimeRef.current * 5) * 1.5, 0, Math.PI * 2);
+              ctx.strokeStyle = '#f472b6';
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+            }
+
+            ctx.beginPath();
+            ctx.arc(0, 0, r, 0, Math.PI * 2);
+            ctx.fillStyle = d.color;
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+
+            // Defender HP bar
+            const bw = d.isHero ? 30 : 18;
+            ctx.fillStyle = 'rgba(2,6,23,0.9)';
+            ctx.fillRect(-bw / 2, -r - 8, bw, 4);
+            ctx.fillStyle = d.isHero ? '#f472b6' : '#38bdf8';
+            ctx.fillRect(-bw / 2, -r - 8, bw * Math.max(0, d.hp / d.maxHp), 4);
+
+            if (d.isHero) {
+              ctx.font = 'bold 10px sans-serif';
+              ctx.textAlign = 'center';
+              ctx.fillStyle = '#fbcfe8';
+              ctx.fillText(`HERO Lv.${d.level}`, 0, r + 13);
+            }
+            ctx.restore();
+          }
+
+          // Draw Enemies
           for (const e of enemiesRef.current) {
             ctx.save();
             ctx.translate(e.x, e.y);
-            const r = e.isFinalBoss ? 20 : e.isBoss ? 17 : 12.5;
+            const r = e.isFinalBoss ? 20 : e.isBoss ? 17 : 12;
 
-            if (e.isBoss) {
-              const auraPulse = r + 7 + Math.sin(animTimeRef.current * 6) * 2.5;
+            if (e.shieldHp > 0) {
               ctx.beginPath();
-              ctx.arc(0, 0, auraPulse, 0, Math.PI * 2);
-              ctx.strokeStyle = e.isFinalBoss ? '#fbbf24' : '#fb7185';
-              ctx.lineWidth = 2;
+              ctx.arc(0, 0, r + 6, 0, Math.PI * 2);
+              ctx.strokeStyle = '#c084fc';
+              ctx.lineWidth = 2.5;
               ctx.stroke();
             }
 
@@ -1804,7 +1960,7 @@ export default function BioDefenseTDPage() {
               ctx.closePath();
               ctx.fillStyle = e.color;
               ctx.fill();
-              ctx.lineWidth = 2.2;
+              ctx.lineWidth = 2;
               ctx.strokeStyle = '#ffffff';
               ctx.stroke();
             } else {
@@ -1815,64 +1971,37 @@ export default function BioDefenseTDPage() {
                 const ang = ((Math.PI * 2) / spikes) * i + animTimeRef.current * 1.3;
                 ctx.beginPath();
                 ctx.moveTo(0, 0);
-                ctx.lineTo(Math.cos(ang) * (r + 5.5), Math.sin(ang) * (r + 5.5));
+                ctx.lineTo(Math.cos(ang) * (r + 5), Math.sin(ang) * (r + 5));
                 ctx.stroke();
               }
               ctx.beginPath();
               ctx.arc(0, 0, r, 0, Math.PI * 2);
               ctx.fillStyle = e.color;
               ctx.fill();
-              ctx.setLineDash([3, 2]);
               ctx.strokeStyle = e.kind === 'intracellular' ? '#f0abfc' : '#fde047';
               ctx.stroke();
-              ctx.setLineDash([]);
             }
 
-            // Vector Boss Crown above Boss HP bar
-            if (e.isBoss) {
-              ctx.fillStyle = e.isFinalBoss ? '#fbbf24' : '#fda4af';
-              ctx.beginPath();
-              ctx.moveTo(-7, -r - 16);
-              ctx.lineTo(-9, -r - 23);
-              ctx.lineTo(-3, -r - 19);
-              ctx.lineTo(0, -r - 25);
-              ctx.lineTo(3, -r - 19);
-              ctx.lineTo(9, -r - 23);
-              ctx.lineTo(7, -r - 16);
-              ctx.closePath();
-              ctx.fill();
-            }
-
-            if (e.slowTimer > 0) {
-              ctx.beginPath();
-              ctx.arc(0, 0, r + 6, 0, Math.PI * 2);
-              ctx.strokeStyle = '#10b981';
-              ctx.lineWidth = 1.6;
-              ctx.stroke();
-            }
-
-            const barW = e.isFinalBoss ? 52 : e.isBoss ? 44 : 32;
+            const barW = e.isFinalBoss ? 52 : e.isBoss ? 44 : 30;
             ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
-            ctx.fillRect(-barW / 2, -r - 13, barW, 5.5);
+            ctx.fillRect(-barW / 2, -r - 12, barW, 5);
             ctx.fillStyle = e.isBoss ? '#f59e0b' : e.hp / e.maxHp > 0.4 ? '#22c55e' : '#ef4444';
-            ctx.fillRect(-barW / 2, -r - 13, barW * Math.max(0, e.hp / e.maxHp), 5.5);
+            ctx.fillRect(-barW / 2, -r - 12, barW * Math.max(0, e.hp / e.maxHp), 5);
 
-            ctx.font = 'bold 12px sans-serif';
+            ctx.font = 'bold 11px sans-serif';
             ctx.textAlign = 'center';
             ctx.fillStyle = e.isBoss ? '#fde047' : '#ffffff';
-            ctx.fillText(e.name, 0, r + 16);
+            ctx.fillText(e.name, 0, r + 15);
             ctx.restore();
           }
 
-          // Projectiles
+          // Projectiles & Splashes
           for (const p of projectilesRef.current) {
             ctx.beginPath();
             ctx.arc(p.x, p.y, 4.8, 0, Math.PI * 2);
             ctx.fillStyle = p.color;
             ctx.fill();
           }
-
-          // Splash Rings
           for (const sp of splashesRef.current) {
             ctx.beginPath();
             ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
@@ -1885,9 +2014,9 @@ export default function BioDefenseTDPage() {
           for (const ft of floatingTextsRef.current) {
             ctx.save();
             ctx.globalAlpha = Math.min(1, ft.life * 1.4);
-            ctx.font = 'bold 13px sans-serif';
+            ctx.font = 'bold 12px sans-serif';
             ctx.textAlign = 'center';
-            ctx.strokeStyle = 'rgba(2, 6, 23, 0.85)';
+            ctx.strokeStyle = 'rgba(2, 6, 23, 0.9)';
             ctx.lineWidth = 3;
             ctx.strokeText(ft.text, ft.x, ft.y);
             ctx.fillStyle = ft.color;
@@ -1906,39 +2035,51 @@ export default function BioDefenseTDPage() {
     return () => cancelAnimationFrame(rafId);
   }, [finalizeGame]);
 
-  const inspectedTower =
-    inspectedPadIdx !== null ? towerSnapshot[inspectedPadIdx] || null : null;
+  const inspectedTower = inspectedPadIdx !== null ? towerSnapshot[inspectedPadIdx] || null : null;
   const inspectedDef = inspectedTower ? TOWER_DEFS[inspectedTower.type] : null;
   const upgradeCost =
     inspectedTower && inspectedDef
-      ? Math.round(inspectedDef.cost * 0.8 * inspectedTower.level)
+      ? Math.round(
+          inspectedDef.cost *
+            0.8 *
+            inspectedTower.level *
+            (inspectedTower.type === 'bleach' && campaignProgress.upgrades.bleach >= 3 ? 0.9 : 1.0)
+        )
       : 0;
   const sellRefund =
-    inspectedTower && inspectedDef
-      ? Math.round(inspectedDef.cost * 0.6 * inspectedTower.level)
-      : 0;
-  const selectedTowerInfo = TOWER_DEFS[selectedBuildType];
+    inspectedTower && inspectedDef ? Math.round(inspectedDef.cost * 0.65 * inspectedTower.level) : 0;
   const currentWaveObj = stage.waves[Math.min(waveIdx, stage.waves.length - 1)];
 
   return (
     <div className="max-w-7xl mx-auto px-2 sm:px-4 pt-1 pb-24 space-y-3 sm:space-y-4">
-      {/* ── Compact Responsive Header ─────────────────────────────────────── */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5 sm:pb-4">
+      {/* ── TOP HEADER ────────────────────────────────────────────────────── */}
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5 sm:pb-3.5">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Link
-            href="/student/play"
-            onClick={() => soundOn && sfx.click()}
-            className="p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-teal-400 transition shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4 sm:w-5 sm:h-5" />
-          </Link>
+          {screenMode === 'battle' ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (soundOn) sfx.click();
+                setScreenMode('map');
+              }}
+              className="p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-teal-400 transition shrink-0 cursor-pointer"
+              title="กลับแผนที่แคมเปญ"
+            >
+              <MapIcon className="w-4 h-4 sm:w-5 sm:h-5" />
+            </button>
+          ) : (
+            <Link
+              href="/student/play"
+              onClick={() => soundOn && sfx.click()}
+              className="p-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-teal-400 transition shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4 sm:w-5 sm:h-5" />
+            </Link>
+          )}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                10 WAVES • BOSS W5 & W10
-              </span>
-              <span className="hidden sm:inline-flex text-[11px] font-mono px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
-                Guardian: {petDisplayName} (+{petBonusPercent}% ATK)
+                KINGDOM RUSH EDITION • 5 STAGES
               </span>
             </div>
             <h1 className="text-base sm:text-xl font-black text-white truncate mt-0.5">
@@ -1957,118 +2098,129 @@ export default function BioDefenseTDPage() {
           <button
             onClick={() => setSoundOn((s) => !s)}
             className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 text-slate-300 hover:text-white transition cursor-pointer"
-            title="เปิด/ปิดเสียง"
           >
             {soundOn ? <Volume2 className="w-4 h-4 text-teal-400" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
           </button>
         </div>
       </div>
 
-      {/* ── Compact 3-Column Stage Switcher ───────────────────────────────── */}
-      <div className="grid grid-cols-3 gap-1.5 sm:gap-3">
-        {STAGES.map((st, idx) => {
-          const active = idx === stageIdx;
-          return (
-            <button
-              key={st.id}
-              onClick={() => {
-                if (soundOn) sfx.click();
-                setStageIdx(idx);
-              }}
-              className={`p-2 sm:p-3 rounded-xl sm:rounded-2xl border transition-all text-left flex items-center justify-between gap-1.5 cursor-pointer ${
-                active
-                  ? 'bg-teal-950/60 border-teal-400 shadow-[0_0_18px_rgba(20,184,166,0.2)]'
-                  : 'bg-slate-900/70 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
-                <StageLucideIcon id={st.id} className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-white truncate flex items-center gap-1">
-                    {clearedStages[st.id] ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    ) : null}
-                    <span className="sm:hidden truncate">{st.shortTab}</span>
-                    <span className="hidden sm:inline truncate">{st.name}</span>
-                  </div>
-                  <div className="hidden sm:block text-xs text-slate-400 truncate">{st.nameTh}</div>
-                </div>
-              </div>
-              <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-slate-950/80 text-teal-300 border border-teal-500/30 shrink-0">
-                +{st.expReward}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {/* ── SCREEN 1: CAMPAIGN WORLD MAP ──────────────────────────────────── */}
+      {screenMode === 'map' && (
+        <CampaignMap
+          progress={campaignProgress}
+          selectedStageIdx={stageIdx}
+          difficulty={difficulty}
+          petDisplayName={petDisplayName}
+          petBonusPercent={petBonusPercent}
+          onSelectStage={(idx) => {
+            if (soundOn) sfx.click();
+            setStageIdx(idx);
+          }}
+          onChangeDifficulty={(d) => {
+            if (soundOn) sfx.click();
+            setDifficulty(d);
+          }}
+          onLaunchBattle={handleLaunchFromMap}
+          onOpenUpgrades={() => setUpgradesOpen(true)}
+          onOpenBestiary={() => setBestiaryOpen(true)}
+        />
+      )}
 
-      {/* ── Adaptive Main Grid: Mobile Portrait Stack / Desktop Side-by-Side ─ */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        <div className="xl:col-span-8 rounded-2xl sm:rounded-3xl bg-slate-900/85 backdrop-blur-xl border border-slate-800 shadow-2xl overflow-hidden">
-          {/* HUD Bar */}
-          <div className="px-3 py-2.5 sm:px-4 sm:py-3 bg-slate-950/90 border-b border-slate-800 space-y-2 sm:space-y-0 sm:flex sm:items-center sm:justify-between gap-2">
-            <div className="flex items-center justify-between sm:justify-start gap-2">
-              <div className="flex items-center gap-1.5 sm:gap-2">
+      {/* ── SCREEN 2: KINGDOM RUSH BATTLEFIELD ────────────────────────────── */}
+      {screenMode === 'battle' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <div className="xl:col-span-8 rounded-2xl sm:rounded-3xl bg-slate-900/85 backdrop-blur-xl border border-slate-800 shadow-2xl overflow-hidden">
+            {/* Battle Top HUD */}
+            <div className="px-3 py-2.5 sm:px-4 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <div className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs font-bold flex items-center gap-1">
                   <Heart className="w-3.5 h-3.5 text-rose-500 fill-rose-500/30" />
-                  <span className="text-rose-400 font-mono">{hp}/10</span>
+                  <span className="text-rose-400 font-mono">{hp}/{stage.maxHp}</span>
                 </div>
                 <div className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs font-bold flex items-center gap-1">
                   <Zap className="w-3.5 h-3.5 text-amber-400 fill-amber-400/30" />
                   <span className="text-amber-300 font-mono">{atp} ATP</span>
                 </div>
                 <div className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300">
-                  W <span className="text-teal-400 font-bold">{Math.min(waveIdx + 1, stage.waves.length)}/10</span>
+                  W <span className="text-teal-400 font-bold">{Math.min(waveIdx + 1, stage.waves.length)}/{stage.waves.length}</span>
                 </div>
               </div>
 
-              <div className="flex sm:hidden items-center gap-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   onClick={() => {
-                    if (soundOn) sfx.click();
-                    setIsPaused((p) => !p);
+                    if (quizCharges > 0 && !endResult) {
+                      if (soundOn) sfx.click();
+                      setSelectedQuizAns(null);
+                      setQuizOpen(true);
+                    }
                   }}
-                  disabled={!waveActive || !!endResult}
-                  className={`p-1.5 rounded-lg border cursor-pointer ${
-                    isPaused
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                      : 'bg-slate-900 border-slate-800 text-slate-400 disabled:opacity-40'
+                  disabled={quizCharges <= 0 || !!endResult}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 transition ${
+                    quizCharges > 0
+                      ? 'bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border-purple-500/50 cursor-pointer'
+                      : 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
                   }`}
-                  title={isPaused ? 'เล่นต่อ' : 'หยุดชั่วคราว'}
+                >
+                  <Brain className="w-3.5 h-3.5 text-purple-400" />
+                  <span>+70⚡ ({quizCharges}/2)</span>
+                </button>
+
+                <button
+                  onClick={() => handleStartWave(waveIdx > 0)}
+                  disabled={waveActive || !!endResult}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1 transition ${
+                    waveActive
+                      ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
+                      : currentWaveObj?.isBossWave
+                      ? 'bg-rose-500 hover:bg-rose-400 text-white cursor-pointer'
+                      : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer'
+                  }`}
+                >
+                  {currentWaveObj?.isBossWave ? <Skull className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                  <span>
+                    {waveActive
+                      ? 'กำลังสู้...'
+                      : waveIdx > 0
+                      ? `💀 เรียก W${waveIdx + 1} (+20⚡)`
+                      : 'เริ่ม Wave 1'}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setIsPaused((p) => !p)}
+                  disabled={!waveActive || !!endResult}
+                  className={`p-1.5 rounded-xl border cursor-pointer disabled:opacity-40 ${
+                    isPaused ? 'bg-amber-500/20 border-amber-400 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                  title="พัก/เล่นต่อ"
                 >
                   {isPaused ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5" />}
                 </button>
+
                 <button
-                  onClick={() => {
-                    if (soundOn) sfx.click();
-                    setAutoWave((a) => !a);
-                  }}
-                  className={`p-1.5 rounded-lg border cursor-pointer ${
-                    autoWave
-                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
-                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  onClick={() => setAutoWave((a) => !a)}
+                  className={`p-1.5 rounded-xl border cursor-pointer ${
+                    autoWave ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'
                   }`}
-                  title="Auto-Wave อัตโนมัติ"
+                  title="Auto-Wave"
                 >
                   <Repeat className="w-3.5 h-3.5" />
                 </button>
+
                 <button
-                  onClick={cycleSpeed}
-                  className={`px-2 py-1 rounded-lg text-xs font-mono font-bold border flex items-center gap-1 cursor-pointer ${
-                    gameSpeed > 1
-                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
-                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  onClick={() => setGameSpeed((s) => (s === 1 ? 2 : s === 2 ? 3 : 1))}
+                  className={`px-2 py-1.5 rounded-xl text-xs font-mono font-bold border flex items-center gap-1 cursor-pointer ${
+                    gameSpeed > 1 ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300' : 'bg-slate-900 border-slate-800 text-slate-400'
                   }`}
                 >
                   <FastForward className="w-3 h-3" />
                   <span>{gameSpeed}x</span>
                 </button>
+
                 <button
-                  onClick={() => {
-                    if (soundOn) sfx.click();
-                    initStage(stageIdx);
-                  }}
-                  className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                  onClick={() => initBattle(stageIdx)}
+                  className="p-1.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
                   title="เริ่มด่านใหม่"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -2076,401 +2228,343 @@ export default function BioDefenseTDPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
-              <button
-                onClick={handleOpenQuiz}
-                disabled={quizCharges <= 0 || !!endResult}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition ${
-                  quizCharges > 0
-                    ? 'bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border-purple-500/50 cursor-pointer'
-                    : 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
-                }`}
-              >
-                <Brain className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                <span className="truncate">คำถาม +60⚡ ({quizCharges}/2)</span>
-              </button>
-
-              <button
-                onClick={handleStartWave}
-                disabled={waveActive || !!endResult}
-                className={`px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wide flex items-center justify-center gap-1.5 transition ${
-                  waveActive
-                    ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
-                    : currentWaveObj?.isBossWave
-                    ? 'bg-rose-500 hover:bg-rose-400 text-white shadow-[0_0_18px_rgba(244,63,94,0.45)] cursor-pointer'
-                    : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(16,185,129,0.35)] cursor-pointer'
-                }`}
-              >
-                {currentWaveObj?.isBossWave ? (
-                  <Skull className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-                )}
-                <span className="truncate">
-                  {waveActive
-                    ? 'กำลังสกัดเชื้อ...'
-                    : currentWaveObj?.bossTier === 'final'
-                    ? 'ปล่อย FINAL BOSS W10'
-                    : currentWaveObj?.bossTier === 'mid'
-                    ? 'ปล่อย BOSS WAVE 5'
-                    : `ปล่อย Wave ${Math.min(waveIdx + 1, 10)}`}
-                </span>
-              </button>
-
-              <button
-                onClick={() => {
-                  if (soundOn) sfx.click();
-                  setIsPaused((p) => !p);
-                }}
-                disabled={!waveActive || !!endResult}
-                className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-bold border items-center gap-1 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                  isPaused
-                    ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                }`}
-                title="หยุดชั่วคราว (สามารถสร้าง/อัปเกรดป้อมได้)"
-              >
-                {isPaused ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5" />}
-                <span>{isPaused ? 'ต่อ' : 'พัก'}</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  if (soundOn) sfx.click();
-                  setAutoWave((a) => !a);
-                }}
-                className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-bold border items-center gap-1 transition cursor-pointer ${
-                  autoWave
-                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                }`}
-                title="ปล่อย Wave ถัดไปอัตโนมัติ"
-              >
-                <Repeat className="w-3.5 h-3.5" />
-                <span>Auto</span>
-              </button>
-
-              <button
-                onClick={cycleSpeed}
-                className={`hidden sm:flex px-2.5 py-1.5 rounded-xl text-xs font-mono font-bold border items-center gap-1 transition cursor-pointer ${
-                  gameSpeed > 1
-                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                }`}
-                title="เร่งความเร็ว 1x / 2x / 3x"
-              >
-                <FastForward className="w-3.5 h-3.5" />
-                <span>{gameSpeed}x</span>
-              </button>
-
-              <button
-                onClick={() => {
-                  if (soundOn) sfx.click();
-                  initStage(stageIdx);
-                }}
-                className="hidden sm:flex p-1.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 hover:text-white transition cursor-pointer"
-                title="เริ่มด่านใหม่"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* ── 10-Wave Timeline Strip (Highlights Boss Wave 5 & Final Boss Wave 10) ── */}
-          <div className="px-3 py-1.5 sm:px-4 bg-slate-950/75 border-b border-slate-800/80 grid grid-cols-10 gap-1">
-            {stage.waves.map((w, idx) => {
-              const wNum = idx + 1;
-              const isCleared = idx < waveIdx || (endResult?.won ?? false);
-              const isCurrent = idx === waveIdx && !endResult?.won;
-              const isBoss = !!w.isBossWave;
-              return (
-                <div
-                  key={wNum}
-                  className={`h-6 rounded-md border text-[11px] font-mono font-bold flex items-center justify-center gap-0.5 transition ${
-                    isCleared
-                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                      : isCurrent
-                      ? isBoss
-                        ? 'bg-rose-500/30 border-rose-400 text-rose-200 animate-pulse'
-                        : 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
-                      : isBoss
-                      ? 'bg-rose-950/50 border-rose-500/35 text-rose-300'
-                      : 'bg-slate-900/70 border-slate-800 text-slate-500'
-                  }`}
-                  title={w.hint}
-                >
-                  {w.bossTier === 'final' ? (
-                    <Crown className="w-3 h-3 text-amber-400 shrink-0" />
-                  ) : isBoss ? (
-                    <Skull className="w-3 h-3 text-rose-400 shrink-0" />
-                  ) : null}
-                  <span>{wNum}</span>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Slim Intel Strip + Viral Shape Legend */}
-          <div
-            className={`px-3 py-1.5 sm:px-4 sm:py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
-              currentWaveObj?.isBossWave
-                ? 'bg-rose-950/40 border-rose-500/30 text-rose-200'
-                : 'bg-slate-900/95 border-slate-800/80 text-slate-200'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              {currentWaveObj?.isBossWave ? (
-                <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              ) : (
+            {/* Intel Strip */}
+            <div className="px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 text-xs text-slate-200">
+              <div className="flex items-center gap-2 min-w-0">
                 <Info className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-              )}
-              <span className="line-clamp-1">{intelMessage}</span>
-            </div>
-            <div className="hidden md:flex items-center gap-2.5 text-[11px] font-mono shrink-0 text-slate-300">
-              <span className="flex items-center gap-1"><span className="text-sky-300">⬡</span>Naked=Bleach</span>
-              <span className="flex items-center gap-1"><span className="text-yellow-300">✹</span>Env=Alcohol</span>
-              <span className="flex items-center gap-1"><span className="text-fuchsia-300">✹</span>Intra=T-Cell</span>
-            </div>
-          </div>
-
-          {/* ADAPTIVE CANVAS */}
-          <div
-            className={`relative w-full bg-slate-950 select-none ${
-              isMobileView ? 'aspect-[380/490]' : 'aspect-[760/400]'
-            }`}
-          >
-            <canvas
-              ref={canvasRef}
-              onClick={handleCanvasClick}
-              className="w-full h-full block cursor-pointer touch-manipulation"
-            />
-
-            {/* Non-blocking Pause Banner (Players can still build/upgrade towers!) */}
-            {isPaused && !quizOpen && !endResult && (
-              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 px-3.5 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/60 backdrop-blur-md text-amber-200 text-xs font-black tracking-wide flex items-center gap-1.5 shadow-lg">
-                <Pause className="w-3.5 h-3.5" />
-                <span>หยุดเวลาชั่วคราว • สร้าง/อัปเกรดป้อมได้</span>
+                <span className="truncate">{intelMessage}</span>
               </div>
-            )}
-
-            {/* Selected Tower Upgrade (Up to Lv.5!) / Sell Floating Pill */}
-            <AnimatePresence>
-              {inspectedPadIdx !== null && inspectedTower && inspectedDef && (
-                <motion.div
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 10 }}
-                  className="absolute bottom-2.5 right-2.5 left-2.5 sm:left-auto z-10 p-2.5 sm:p-3 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl flex flex-wrap items-center justify-between gap-2"
+              {cursorMode !== 'build' && (
+                <button
+                  type="button"
+                  onClick={() => setCursorMode('build')}
+                  className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/50 text-[11px] font-bold shrink-0 cursor-pointer"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <TowerLucideIcon type={inspectedTower.type} className="w-4 h-4 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-black text-white flex items-center gap-1.5">
-                        <span className="truncate">{inspectedDef.shortName}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono">
-                          Lv.{inspectedTower.level}/{MAX_TOWER_LEVEL}
+                  ยกเลิกโหมดเล็ง ✕
+                </button>
+              )}
+            </div>
+
+            {/* ADAPTIVE BATTLEFIELD CANVAS */}
+            <div className={`relative w-full bg-slate-950 select-none ${isMobileView ? 'aspect-[380/490]' : 'aspect-[760/400]'}`}>
+              <canvas
+                ref={canvasRef}
+                onClick={handleCanvasClick}
+                className={`w-full h-full block touch-manipulation ${
+                  cursorMode !== 'build' ? 'cursor-crosshair' : 'cursor-pointer'
+                }`}
+              />
+
+              {/* Mode Prompt Banner */}
+              {cursorMode !== 'build' && !endResult && !quizOpen && (
+                <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-10 px-3.5 py-1.5 rounded-full bg-amber-500/25 border border-amber-400 text-amber-100 text-xs font-black backdrop-blur-md shadow-lg">
+                  {cursorMode === 'move_hero'
+                    ? '🦸 แตะตำแหน่งบนสนามรบเพื่อสั่งฮีโร่เดินไปสกัด!'
+                    : cursorMode === 'move_rally'
+                    ? '🚩 แตะจุดบนถนนเพื่อย้ายจุดรวมพลทหาร Macrophage!'
+                    : cursorMode === 'spell_reinforcements'
+                    ? '🧫 แตะจุดบนถนนเพื่อส่งหน่วย NK Cell ฉุกเฉิน!'
+                    : '☄️ แตะเป้าหมายเพื่อปล่อยพายุ Interferon-α Storm!'}
+                </div>
+              )}
+
+              {/* Tower Upgrade & Lv.4 Branching Specialization Pill */}
+              <AnimatePresence>
+                {inspectedPadIdx !== null && inspectedTower && inspectedDef && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 10 }}
+                    className="absolute bottom-2.5 right-2.5 left-2.5 sm:left-auto z-10 p-3 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl space-y-2 max-w-md"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <TowerLucideIcon type={inspectedTower.type} className="w-4 h-4 shrink-0" />
+                        <span className="text-xs font-black text-white truncate">
+                          {inspectedTower.branch
+                            ? inspectedDef.branches.find((b) => b.key === inspectedTower.branch)?.name
+                            : `${inspectedDef.shortName} Lv.${inspectedTower.level}`}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-400 truncate">{inspectedDef.roleTh}</div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 ml-auto">
-                    <button
-                      onClick={handleUpgradeTower}
-                      disabled={inspectedTower.level >= MAX_TOWER_LEVEL}
-                      className={`px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
-                        inspectedTower.level >= MAX_TOWER_LEVEL
-                          ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                          : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer'
-                      }`}
-                    >
-                      {inspectedTower.level >= MAX_TOWER_LEVEL ? 'MAX' : `อัปเกรด ${upgradeCost}⚡`}
-                    </button>
-                    <button
-                      onClick={handleSellTower}
-                      className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition cursor-pointer"
-                    >
-                      รื้อ +{sellRefund}
-                    </button>
-                    <button
-                      onClick={() => setInspectedPadIdx(null)}
-                      className="px-1.5 py-1 text-xs text-slate-400 hover:text-white cursor-pointer"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Virology Quiz Overlay */}
-            <AnimatePresence>
-              {quizOpen && currentQuizItem && (
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="absolute inset-0 z-20 bg-slate-950/95 backdrop-blur-md p-3.5 sm:p-6 flex flex-col justify-between overflow-y-auto"
-                >
-                  <div className="space-y-3 max-w-2xl mx-auto w-full">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">
-                        สังเคราะห์ +60 ATP (หยุดเวลาชั่วคราว)
-                      </span>
                       <button
-                        onClick={handleCloseQuiz}
-                        className="text-xs font-bold text-slate-300 hover:text-white px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer"
+                        onClick={() => setInspectedPadIdx(null)}
+                        className="text-xs text-slate-400 hover:text-white px-1.5 cursor-pointer"
                       >
-                        ปิด ✕
+                        ✕
                       </button>
                     </div>
 
-                    <p className="text-sm sm:text-base font-bold text-white leading-relaxed">
-                      {currentQuizItem.q}
-                    </p>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {currentQuizItem.choices.map((ch, idx) => {
-                        const isPicked = selectedQuizAns === ch;
-                        const isRight = ch === currentQuizItem.answer;
-                        let cls =
-                          'bg-slate-900/90 hover:border-purple-400 border-slate-800 text-slate-200';
-                        if (selectedQuizAns !== null) {
-                          if (isRight) {
-                            cls = 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-bold';
-                          } else if (isPicked) {
-                            cls = 'bg-rose-500/20 border-rose-500 text-rose-200';
-                          } else {
-                            cls = 'bg-slate-900/40 border-slate-800/60 text-slate-500';
-                          }
-                        }
-                        return (
+                    {/* Lv.4 Branching Choice! */}
+                    {inspectedTower.level === MAX_BASE_TOWER_LEVEL && !inspectedTower.branch ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        {inspectedDef.branches.map((br) => (
                           <button
-                            key={idx}
-                            onClick={() => handleSelectQuizChoice(ch)}
-                            disabled={selectedQuizAns !== null}
-                            className={`text-left p-2.5 sm:p-3 rounded-xl border text-xs sm:text-sm transition ${cls} ${
-                              selectedQuizAns === null ? 'cursor-pointer' : ''
+                            key={br.key}
+                            type="button"
+                            disabled={atp < br.cost}
+                            onClick={() => handleChooseBranch(br.key, br.cost, br.shortName, br.color)}
+                            className={`p-2 rounded-xl border text-left transition ${
+                              atp >= br.cost
+                                ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/60 cursor-pointer'
+                                : 'bg-slate-950/60 border-slate-800 opacity-50 cursor-not-allowed'
                             }`}
                           >
-                            {ch}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {selectedQuizAns !== null && (
-                      <div
-                        className={`p-3 rounded-xl border text-xs leading-relaxed flex flex-col sm:flex-row sm:items-center gap-2.5 ${
-                          selectedQuizAns === currentQuizItem.answer
-                            ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
-                            : 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-                        }`}
-                      >
-                        <div className="flex items-start gap-2 flex-1">
-                          {selectedQuizAns === currentQuizItem.answer ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                          ) : (
-                            <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                          )}
-                          <div>
-                            <div className="font-bold mb-0.5">
-                              {selectedQuizAns === currentQuizItem.answer
-                                ? 'ถูกต้อง! รับพลังงาน +60 ATP'
-                                : `คำตอบที่ถูกคือ: ${currentQuizItem.answer}`}
+                            <div className="text-xs font-black text-white flex items-center justify-between">
+                              <span className="truncate">★ {br.shortName}</span>
+                              <span className="text-amber-300 font-mono">{br.cost}⚡</span>
                             </div>
-                            <div className="text-slate-300">{currentQuizItem.explanation}</div>
-                          </div>
-                        </div>
+                            <div className="text-[10px] text-cyan-300 font-bold mt-0.5">{br.tag}</div>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {inspectedTower.level < MAX_BASE_TOWER_LEVEL && (
                         <button
-                          onClick={handleCloseQuiz}
-                          className="w-full sm:w-auto px-4 py-2 rounded-xl bg-white text-slate-950 font-black text-xs shrink-0 cursor-pointer"
+                          onClick={handleUpgradeTower}
+                          disabled={atp < upgradeCost}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-black transition ${
+                            atp >= upgradeCost
+                              ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer'
+                              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                          }`}
                         >
-                          กลับเข้าสนามรบ →
+                          อัปเกรด Lv.{inspectedTower.level + 1} ({upgradeCost}⚡)
+                        </button>
+                      )}
+                      {inspectedTower.type === 'barracks' && (
+                        <button
+                          onClick={() => setCursorMode('move_rally')}
+                          className="px-3 py-1.5 rounded-xl text-xs font-bold bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/50 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Crosshair className="w-3.5 h-3.5" />
+                          <span>ย้ายจุดรวมพล</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={handleSellTower}
+                        className="ml-auto px-2.5 py-1.5 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
+                      >
+                        รื้อ +{sellRefund}⚡
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Virology Quiz Overlay */}
+              <AnimatePresence>
+                {quizOpen && currentQuizItem && (
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    className="absolute inset-0 z-20 bg-slate-950/95 backdrop-blur-md p-4 sm:p-6 overflow-y-auto"
+                  >
+                    <div className="space-y-3 max-w-2xl mx-auto">
+                      <div className="flex items-center justify-between">
+                        <span className="px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">
+                          +70 ATP & ลดคูลดาวน์สกิล 50%
+                        </span>
+                        <button
+                          onClick={() => {
+                            if (selectedQuizAns !== null) setQuizCursor((p) => p + 1);
+                            setSelectedQuizAns(null);
+                            setQuizOpen(false);
+                          }}
+                          className="text-xs font-bold text-slate-300 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer"
+                        >
+                          ปิด ✕
                         </button>
                       </div>
-                    )}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Victory / Defeat Result Modal */}
-            <AnimatePresence>
-              {endResult && (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.96 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="absolute inset-0 z-30 bg-slate-950/93 backdrop-blur-md p-5 flex flex-col items-center justify-center text-center"
-                >
-                  <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-slate-700 flex items-center justify-center mb-3">
-                    {endResult.won ? (
-                      <Trophy className="w-8 h-8 text-amber-400" />
-                    ) : (
-                      <AlertTriangle className="w-8 h-8 text-rose-400" />
-                    )}
-                  </div>
-                  <h2 className="text-lg sm:text-2xl font-black text-white">
-                    {endResult.won
-                      ? `พิชิตครบ 10 Waves ปกป้อง ${stage.organLabel} สำเร็จ!`
-                      : `พ่ายแพ้ใน Wave ${waveIdx + 1}/10 (${stage.organLabel} ติดเชื้อ!)`}
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-300 max-w-md mt-1.5">
-                    {endResult.won
-                      ? 'สุดยอด! คุณปราบทั้งมิดบอส Wave 5 และไฟนอลบอส Wave 10 ได้อย่างสมบูรณ์แบบ'
-                      : 'เคล็ดลับ: อัปเกรดป้อม Bleach สกัด Naked Virus และสร้าง CD8+ T-Cell ไว้รุมยิงบอสใน Wave 5 และ Wave 10!'}
-                  </p>
-
-                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
-                    <div className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono">
-                      คะแนน: <span className="text-cyan-400 font-bold">{score}</span>
-                    </div>
-                    <div className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono">
-                      รางวัล:{' '}
-                      {endResult.saving ? (
-                        <span className="text-slate-400">กำลังบันทึก...</span>
-                      ) : (
-                        <span className="text-emerald-400 font-bold">
-                          +{endResult.awardedExp ?? 0} EXP
-                          {endResult.awardedExp === 0 && ' (โหมดฝึกซ้อม)'}
-                        </span>
+                      <p className="text-sm sm:text-base font-bold text-white">{currentQuizItem.q}</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {currentQuizItem.choices.map((ch, idx) => {
+                          const isRight = ch === currentQuizItem.answer;
+                          const isPicked = selectedQuizAns === ch;
+                          let cls = 'bg-slate-900 border-slate-800 hover:border-purple-400 text-slate-200';
+                          if (selectedQuizAns !== null) {
+                            if (isRight) cls = 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-bold';
+                            else if (isPicked) cls = 'bg-rose-500/20 border-rose-500 text-rose-200';
+                            else cls = 'bg-slate-900/40 border-slate-800 text-slate-500';
+                          }
+                          return (
+                            <button
+                              key={idx}
+                              onClick={() => handleSelectQuizChoice(ch)}
+                              disabled={selectedQuizAns !== null}
+                              className={`text-left p-3 rounded-xl border text-xs sm:text-sm transition cursor-pointer ${cls}`}
+                            >
+                              {ch}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {selectedQuizAns !== null && (
+                        <div className="p-3 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex items-start gap-2">
+                            {selectedQuizAns === currentQuizItem.answer ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                            )}
+                            <span>{currentQuizItem.explanation}</span>
+                          </div>
+                          <button
+                            onClick={() => {
+                              setQuizCursor((p) => p + 1);
+                              setSelectedQuizAns(null);
+                              setQuizOpen(false);
+                            }}
+                            className="px-4 py-2 rounded-xl bg-white text-slate-950 font-black shrink-0 cursor-pointer"
+                          >
+                            ลุยต่อ →
+                          </button>
+                        </div>
                       )}
                     </div>
-                    {!endResult.saving && (endResult.awardedExp ?? 0) > 0 && (
-                      <div className="px-3.5 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-xs font-mono text-emerald-300 font-bold">
-                        🧬 +{Math.round((endResult.awardedExp ?? 0) * 0.8)} Empire Biomass
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Victory / Defeat Result Modal (with 3-Star Rating & Empire Biomass!) */}
+              <AnimatePresence>
+                {endResult && (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.96 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0 }}
+                    className="absolute inset-0 z-30 bg-slate-950/94 backdrop-blur-md p-5 flex flex-col items-center justify-center text-center"
+                  >
+                    {endResult.won ? (
+                      <div className="flex items-center gap-2 mb-2">
+                        {[1, 2, 3].map((n) => (
+                          <Star
+                            key={n}
+                            className={`w-9 h-9 ${
+                              endResult.starsEarned >= n
+                                ? 'fill-amber-400 text-amber-400 drop-shadow-[0_0_12px_rgba(251,191,36,0.7)]'
+                                : 'text-slate-700'
+                            }`}
+                          />
+                        ))}
                       </div>
+                    ) : (
+                      <AlertTriangle className="w-12 h-12 text-rose-400 mb-2" />
                     )}
-                  </div>
 
-                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-                    <button
-                      onClick={() => initStage(stageIdx)}
-                      className="px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs uppercase tracking-wider cursor-pointer transition"
-                    >
-                      เล่นอีกครั้ง
-                    </button>
-                    {endResult.won && stageIdx < STAGES.length - 1 && (
+                    <h2 className="text-lg sm:text-2xl font-black text-white">
+                      {endResult.won ? `พิชิต ${stage.name} สำเร็จ!` : `พ่ายแพ้ใน Wave ${waveIdx + 1}/${stage.waves.length}`}
+                    </h2>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                      <div className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono">
+                        คะแนน: <span className="text-cyan-400 font-bold">{score.toLocaleString()}</span>
+                      </div>
+                      <div className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono">
+                        {endResult.saving ? (
+                          <span className="text-slate-400">กำลังบันทึก...</span>
+                        ) : (
+                          <span className="text-emerald-400 font-bold">+{endResult.awardedExp ?? 0} EXP</span>
+                        )}
+                      </div>
+                      {!endResult.saving && (endResult.awardedExp ?? 0) > 0 && (
+                        <div className="px-3 py-1.5 rounded-xl bg-emerald-950/70 border border-emerald-500/40 text-xs font-mono text-emerald-300 font-bold">
+                          🧬 +{Math.round((endResult.awardedExp ?? 0) * 0.8)} Empire Biomass
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                       <button
-                        onClick={() => setStageIdx((idx) => idx + 1)}
-                        className="px-4 py-2 rounded-xl bg-purple-500 hover:bg-purple-400 text-white font-black text-xs uppercase tracking-wider cursor-pointer transition"
+                        onClick={() => initBattle(stageIdx)}
+                        className="px-4 py-2 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs cursor-pointer"
                       >
-                        ด่านถัดไป →
+                        เล่นด่านนี้อีกครั้ง
                       </button>
-                    )}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
+                      <button
+                        onClick={() => setScreenMode('map')}
+                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs cursor-pointer"
+                      >
+                        กลับแผนที่แคมเปญ & อัปเกรด⭐
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
 
-          {/* ── MOBILE COMPACT 4-SLOT TOWER DOCK ──────────────────────────── */}
-          <div className="xl:hidden p-2.5 sm:p-3 bg-slate-950/95 border-t border-slate-800 space-y-2">
-            <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
-              {(Object.keys(TOWER_DEFS) as TowerKey[]).map((key) => {
+            {/* ── KINGDOM RUSH HERO & 2 ACTIVE SPELLS BAR ─────────────────── */}
+            <div className="p-2.5 sm:p-3 bg-slate-950/95 border-t border-slate-800 grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={heroHud.dead}
+                onClick={() => {
+                  if (soundOn) sfx.click();
+                  setCursorMode((m) => (m === 'move_hero' ? 'build' : 'move_hero'));
+                }}
+                className={`p-2 rounded-xl border text-left transition flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                  cursorMode === 'move_hero'
+                    ? 'bg-pink-500/25 border-pink-400 ring-2 ring-pink-400/40'
+                    : 'bg-slate-900 border-pink-500/30 hover:border-pink-400'
+                }`}
+              >
+                <Crown className="w-5 h-5 text-pink-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-white truncate">
+                    {heroHud.dead ? 'Hero เกิดใหม่...' : `Hero Lv.${heroHud.level}`}
+                  </div>
+                  <div className="text-[10px] font-mono text-pink-300">
+                    HP {heroHud.hp}/{heroHud.maxHp}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={spellCds.reinforcements > 0}
+                onClick={() => activateSpellMode('reinforcements')}
+                className={`p-2 rounded-xl border text-left transition flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                  cursorMode === 'spell_reinforcements'
+                    ? 'bg-emerald-500/25 border-emerald-400 ring-2 ring-emerald-400/40'
+                    : 'bg-slate-900 border-emerald-500/30 hover:border-emerald-400'
+                }`}
+              >
+                <Users className="w-5 h-5 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-white truncate">NK Squad</div>
+                  <div className="text-[10px] font-mono text-emerald-300">
+                    {spellCds.reinforcements > 0 ? `CD ${spellCds.reinforcements}s` : 'พร้อมใช้!'}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={spellCds.interferon > 0}
+                onClick={() => activateSpellMode('interferon')}
+                className={`p-2 rounded-xl border text-left transition flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                  cursorMode === 'spell_interferon'
+                    ? 'bg-orange-500/25 border-orange-400 ring-2 ring-orange-400/40'
+                    : 'bg-slate-900 border-orange-500/30 hover:border-orange-400'
+                }`}
+              >
+                <Flame className="w-5 h-5 text-orange-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-white truncate">IFN Storm</div>
+                  <div className="text-[10px] font-mono text-orange-300">
+                    {spellCds.interferon > 0 ? `CD ${spellCds.interferon}s` : 'พร้อมยิง!'}
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            {/* Mobile 4-Slot Tower Dock */}
+            <div className="xl:hidden p-2.5 bg-slate-950 border-t border-slate-800 grid grid-cols-4 gap-1.5">
+              {TOWER_ORDER.map((key) => {
                 const def = TOWER_DEFS[key];
-                const isSelected = selectedBuildType === key;
+                const isSel = selectedBuildType === key;
                 const canAfford = atp >= def.cost;
                 return (
                   <button
@@ -2478,112 +2572,86 @@ export default function BioDefenseTDPage() {
                     onClick={() => {
                       if (soundOn) sfx.click();
                       setSelectedBuildType(key);
+                      setCursorMode('build');
                       setInspectedPadIdx(null);
                     }}
-                    className={`p-2 rounded-xl border text-center transition-all flex flex-col items-center justify-between gap-1 cursor-pointer ${
-                      isSelected
-                        ? `border-2 ${def.badgeClass} shadow-md`
-                        : 'border-slate-800 bg-slate-900/80'
+                    className={`p-2 rounded-xl border text-left transition cursor-pointer ${
+                      isSel ? `border-2 ${def.badgeClass}` : 'border-slate-800 bg-slate-900'
                     } ${!canAfford ? 'opacity-55' : ''}`}
                   >
-                    <div className="flex items-center justify-between w-full">
-                      <TowerLucideIcon type={key} className="w-4 h-4 shrink-0" />
-                      <span
-                        className={`text-[11px] font-mono font-bold px-1 rounded ${
-                          canAfford ? 'text-amber-300' : 'text-rose-400'
-                        }`}
-                      >
-                        {def.cost}⚡
-                      </span>
+                    <div className="flex items-center justify-between">
+                      <TowerLucideIcon type={key} className="w-3.5 h-3.5" />
+                      <span className="text-[10px] font-mono font-bold text-amber-300">{def.cost}⚡</span>
                     </div>
-                    <div className="text-xs font-black text-white leading-tight truncate w-full text-left">
-                      {def.shortName}
-                    </div>
-                    <div className="text-[11px] font-semibold text-slate-300 leading-tight truncate w-full text-left">
-                      {def.compactTag}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800/90 text-xs text-slate-300 flex items-center gap-2">
-              <TowerLucideIcon type={selectedBuildType} className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">
-                <b className="text-white">{selectedTowerInfo.shortName}:</b> {selectedTowerInfo.virologyNote}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* ── DESKTOP SIDE TACTICAL COMMAND PANEL ─────────────────────────── */}
-        <div className="hidden xl:flex xl:col-span-4 flex-col gap-3">
-          <div className="p-4 rounded-3xl bg-slate-900/85 backdrop-blur-xl border border-slate-800 shadow-xl space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
-                <Shield className="w-4 h-4 text-teal-400" />
-                <span>เลือกป้อม (อัปเกรดสูงสุด Lv.5)</span>
-              </h2>
-              <span className="text-xs font-mono font-bold text-amber-300">{atp} ATP</span>
-            </div>
-
-            <p className="text-xs text-slate-400">
-              คลิกเลือกป้อมด้านล่าง แล้วคลิกจุด <b className="text-teal-300">[+]</b> บนสนามรบเพื่อสร้าง
-            </p>
-
-            <div className="space-y-2.5">
-              {(Object.keys(TOWER_DEFS) as TowerKey[]).map((key) => {
-                const def = TOWER_DEFS[key];
-                const isSelected = selectedBuildType === key;
-                const canAfford = atp >= def.cost;
-                return (
-                  <button
-                    key={key}
-                    onClick={() => {
-                      if (soundOn) sfx.click();
-                      setSelectedBuildType(key);
-                      setInspectedPadIdx(null);
-                    }}
-                    className={`w-full text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
-                      isSelected
-                        ? `border-2 ${def.badgeClass} shadow-lg`
-                        : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                    } ${!canAfford ? 'opacity-60' : ''}`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-black text-white flex items-center gap-2">
-                        <TowerLucideIcon type={key} className="w-4 h-4" />
-                        <span>{def.name}</span>
-                      </span>
-                      <span
-                        className={`text-xs font-mono font-bold px-2 py-0.5 rounded-md ${
-                          canAfford ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-400'
-                        }`}
-                      >
-                        {def.cost} ATP
-                      </span>
-                    </div>
-                    <div className="text-xs font-semibold text-slate-200 mt-1">{def.roleTh}</div>
-                    <div className="text-xs text-slate-400 mt-0.5 leading-relaxed">{def.virologyNote}</div>
+                    <div className="text-[11px] font-black text-white truncate mt-0.5">{def.shortName}</div>
+                    <div className="text-[10px] text-slate-400 truncate">{def.compactTag}</div>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="p-4 rounded-3xl bg-slate-900/75 border border-slate-800 space-y-2 text-xs">
-            <div className="font-bold text-white">ตารางบอสประจำด่าน (10 Waves)</div>
-            <div className="text-slate-300 flex items-center gap-2">
-              <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              <span><b>Wave 5 (Mid-Boss):</b> CAV-1 / PRRSV / SuHV-1 (+50 ATP โบนัสเมื่อผ่าน)</span>
-            </div>
-            <div className="text-slate-300 flex items-center gap-2">
-              <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span><b>Wave 10 (Final Boss):</b> มหาศึกบอสคู่ FIPV, ASFV และ Rabies Titan</span>
+          {/* ── DESKTOP SIDE TACTICAL COMMAND PANEL ───────────────────────── */}
+          <div className="hidden xl:flex xl:col-span-4 flex-col gap-3">
+            <div className="p-4 rounded-3xl bg-slate-900/85 border border-slate-800 shadow-xl space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-black text-white uppercase flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-teal-400" />
+                  <span>4 ป้อมหลัก (แตกสาย Lv.4!)</span>
+                </h2>
+                <span className="text-xs font-mono font-bold text-amber-300">{atp} ATP</span>
+              </div>
+
+              <div className="space-y-2.5">
+                {TOWER_ORDER.map((key) => {
+                  const def = TOWER_DEFS[key];
+                  const isSel = selectedBuildType === key;
+                  const canAfford = atp >= def.cost;
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => {
+                        if (soundOn) sfx.click();
+                        setSelectedBuildType(key);
+                        setCursorMode('build');
+                        setInspectedPadIdx(null);
+                      }}
+                      className={`w-full text-left p-3 rounded-2xl border transition cursor-pointer ${
+                        isSel ? `border-2 ${def.badgeClass}` : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                      } ${!canAfford ? 'opacity-60' : ''}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-black text-white flex items-center gap-2">
+                          <TowerLucideIcon type={key} className="w-4 h-4" />
+                          <span>{def.name}</span>
+                        </span>
+                        <span className="text-xs font-mono font-bold text-amber-300">{def.cost}⚡</span>
+                      </div>
+                      <div className="text-xs text-slate-200 mt-1">{def.roleTh}</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Lv.4: <span className="text-cyan-300">{def.branches[0].shortName}</span> /{' '}
+                        <span className="text-amber-300">{def.branches[1].shortName}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>
-      </div>
+      )}
+
+      {/* Modals */}
+      <AnimatePresence>
+        {upgradesOpen && (
+          <UpgradeTreeModal
+            progress={campaignProgress}
+            onUpdateUpgrades={handleUpdateUpgrades}
+            onClose={() => setUpgradesOpen(false)}
+          />
+        )}
+        {bestiaryOpen && <BestiaryModal onClose={() => setBestiaryOpen(false)} />}
+      </AnimatePresence>
     </div>
   );
 }
