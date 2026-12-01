@@ -165,6 +165,139 @@ function BossVirusMesh({ position }: { position: [number, number, number] }) {
   );
 }
 
+// ── 3D Landmark: Apex Virus Dragon World Boss (+500 EXP) ────────────────────
+function VirusDragonBossMesh({ position }: { position: [number, number, number] }) {
+  const rootRef = useRef<THREE.Group>(null);
+  const leftWingRef = useRef<THREE.Group>(null);
+  const rightWingRef = useRef<THREE.Group>(null);
+  const auraRef = useRef<THREE.Mesh>(null);
+  const tailRef = useRef<THREE.Group>(null);
+
+  useFrame((state, delta) => {
+    const t = state.clock.getElapsedTime();
+    if (rootRef.current) {
+      rootRef.current.rotation.y += delta * 0.45;
+      rootRef.current.position.y = Math.sin(t * 2.4) * 0.12;
+    }
+    const flap = Math.sin(t * 4.8) * 0.55;
+    if (leftWingRef.current) leftWingRef.current.rotation.z = 0.25 + flap;
+    if (rightWingRef.current) rightWingRef.current.rotation.z = -0.25 - flap;
+    if (tailRef.current) tailRef.current.rotation.y = Math.sin(t * 3.5) * 0.35;
+    if (auraRef.current) {
+      auraRef.current.rotation.z += delta * 1.1;
+      const pulse = 1 + Math.sin(t * 3.2) * 0.12;
+      auraRef.current.scale.set(pulse, pulse, 1);
+    }
+  });
+
+  return (
+    <group position={position}>
+      {/* Ground Fiery Aura Ring */}
+      <mesh ref={auraRef} position={[0, -0.38, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <torusGeometry args={[0.72, 0.045, 10, 32]} />
+        <meshStandardMaterial color="#f59e0b" emissive="#ef4444" emissiveIntensity={1.6} />
+      </mesh>
+
+      {/* Subtle Vertical World-Boss Beacon Beam */}
+      <mesh position={[0, 1.3, 0]}>
+        <cylinderGeometry args={[0.04, 0.22, 3.2, 12, 1, true]} />
+        <meshBasicMaterial color="#ef4444" transparent opacity={0.14} side={THREE.DoubleSide} depthWrite={false} />
+      </mesh>
+
+      {/* Hovering Articulated Virus Dragon */}
+      <group ref={rootRef} scale={1.15}>
+        {/* Armored Viral Torso */}
+        <mesh scale={[0.9, 0.75, 1.45]}>
+          <octahedronGeometry args={[0.32, 1]} />
+          <meshStandardMaterial color="#991b1b" emissive="#dc2626" emissiveIntensity={0.85} roughness={0.2} metalness={0.75} />
+        </mesh>
+
+        {/* Glowing Bio-Core Chest */}
+        <mesh position={[0, -0.02, 0.14]}>
+          <sphereGeometry args={[0.16, 12, 12]} />
+          <meshStandardMaterial color="#fbbf24" emissive="#f59e0b" emissiveIntensity={1.8} />
+        </mesh>
+
+        {/* Neck & Fierce Horned Head */}
+        <group position={[0, 0.22, 0.42]}>
+          <mesh rotation={[0.35, 0, 0]}>
+            <coneGeometry args={[0.16, 0.38, 6]} />
+            <meshStandardMaterial color="#7f1d1d" emissive="#b91c1c" emissiveIntensity={0.7} metalness={0.7} roughness={0.25} />
+          </mesh>
+          {/* Glowing Eyes */}
+          <mesh position={[-0.07, 0.04, 0.1]}>
+            <sphereGeometry args={[0.032, 8, 8]} />
+            <meshStandardMaterial color="#fef08a" emissive="#facc15" emissiveIntensity={2.5} />
+          </mesh>
+          <mesh position={[0.07, 0.04, 0.1]}>
+            <sphereGeometry args={[0.032, 8, 8]} />
+            <meshStandardMaterial color="#fef08a" emissive="#facc15" emissiveIntensity={2.5} />
+          </mesh>
+          {/* Twin Golden Crown Horns */}
+          <mesh position={[-0.09, 0.18, -0.05]} rotation={[-0.5, 0, 0.35]}>
+            <coneGeometry args={[0.035, 0.26, 5]} />
+            <meshStandardMaterial color="#fbbf24" emissive="#f59e0b" emissiveIntensity={1.1} metalness={0.9} roughness={0.15} />
+          </mesh>
+          <mesh position={[0.09, 0.18, -0.05]} rotation={[-0.5, 0, -0.35]}>
+            <coneGeometry args={[0.035, 0.26, 5]} />
+            <meshStandardMaterial color="#fbbf24" emissive="#f59e0b" emissiveIntensity={1.1} metalness={0.9} roughness={0.15} />
+          </mesh>
+        </group>
+
+        {/* Left Flapping Dragon Wing */}
+        <group ref={leftWingRef} position={[-0.22, 0.1, 0.02]}>
+          <mesh position={[-0.42, 0.08, -0.05]} rotation={[0.1, 0.15, 0.12]}>
+            <boxGeometry args={[0.85, 0.03, 0.48]} />
+            <meshStandardMaterial color="#dc2626" emissive="#991b1b" emissiveIntensity={0.9} transparent opacity={0.92} metalness={0.5} roughness={0.3} />
+          </mesh>
+          <mesh position={[-0.42, 0.1, 0.16]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[0.022, 0.028, 0.88, 6]} />
+            <meshStandardMaterial color="#fbbf24" emissive="#d97706" emissiveIntensity={0.9} metalness={0.85} />
+          </mesh>
+        </group>
+
+        {/* Right Flapping Dragon Wing */}
+        <group ref={rightWingRef} position={[0.22, 0.1, 0.02]}>
+          <mesh position={[0.42, 0.08, -0.05]} rotation={[0.1, -0.15, -0.12]}>
+            <boxGeometry args={[0.85, 0.03, 0.48]} />
+            <meshStandardMaterial color="#dc2626" emissive="#991b1b" emissiveIntensity={0.9} transparent opacity={0.92} metalness={0.5} roughness={0.3} />
+          </mesh>
+          <mesh position={[0.42, 0.1, 0.16]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[0.022, 0.028, 0.88, 6]} />
+            <meshStandardMaterial color="#fbbf24" emissive="#d97706" emissiveIntensity={0.9} metalness={0.85} />
+          </mesh>
+        </group>
+
+        {/* Whipping Spiked Tail */}
+        <group ref={tailRef} position={[0, -0.02, -0.45]}>
+          <mesh rotation={[-Math.PI / 2.2, 0, 0]} position={[0, -0.04, -0.22]}>
+            <coneGeometry args={[0.1, 0.52, 6]} />
+            <meshStandardMaterial color="#7f1d1d" emissive="#dc2626" emissiveIntensity={0.7} metalness={0.65} />
+          </mesh>
+          <mesh position={[0, -0.06, -0.48]}>
+            <octahedronGeometry args={[0.09, 0]} />
+            <meshStandardMaterial color="#fbbf24" emissive="#f59e0b" emissiveIntensity={1.6} />
+          </mesh>
+        </group>
+      </group>
+
+      {/* World Boss Floating Title */}
+      <Billboard position={[0, 1.15, 0]}>
+        <Text
+          fontSize={0.17}
+          color="#fde047"
+          outlineWidth={0.03}
+          outlineColor="#7f1d1d"
+          anchorX="center"
+          anchorY="middle"
+        >
+          🐉 มังกรไวรัส (+500 EXP)
+        </Text>
+      </Billboard>
+    </group>
+  );
+}
+
 // ── 3D Landmark: Grand Guild Capital Citadel (HQ-Style Castle Landmark) ─────
 // ── 3D Landmark: Guild Citadel (Grand 4-Bastion Imperial Fortress 2x2) ────────
 function GuildCitadelMesh({ 
@@ -1707,9 +1840,14 @@ export default function EmpireCanvas3D({
       isMine: boolean;
     }[] = [];
     const chests: { id: string; x: number; y: number }[] = [];
+    const dragons: { id: string; x: number; y: number }[] = [];
 
     Object.values(tiles).forEach((t) => {
       const coord = `${t.x},${t.y}`;
+      if (t.type === 'boss' && t.isDragonBoss) {
+        dragons.push({ id: coord, x: t.x, y: t.y });
+        return;
+      }
       if (!isGmUser && !exploredTiles.has(coord)) return;
 
       if (t.type === 'chest') {
@@ -1768,7 +1906,7 @@ export default function EmpireCanvas3D({
       };
     });
 
-    return { bosses, citadels, structures, chests };
+    return { bosses, dragons, citadels, structures, chests };
   }, [tiles, guilds, exploredTiles, isGmUser, myUid]);
 
   // Approach 2: Compute exactly 1 HQ Base Landmark per Student (Prioritize isCapital or fortified outpost)
@@ -1979,6 +2117,17 @@ export default function EmpireCanvas3D({
             <BossVirusMesh
               key={b.id}
               position={[worldX, 0.45, worldZ]}
+            />
+          );
+        })}
+
+        {/* 3.5 Apex Virus Dragon World Bosses (+500 EXP) */}
+        {landmarks.dragons.map((d) => {
+          const { worldX, worldZ } = getHexWorldPos(d.x, d.y);
+          return (
+            <VirusDragonBossMesh
+              key={`dragon-${d.id}`}
+              position={[worldX, 0.85, worldZ]}
             />
           );
         })}

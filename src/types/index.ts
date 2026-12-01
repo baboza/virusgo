@@ -180,6 +180,7 @@ export interface EmpireTile {
   guildName?: string;
   bonusExp?: number;
   isOutpost?: boolean;
+  isDragonBoss?: boolean;
   dailyExp?: number;
   lastClaimedDate?: string;
   shieldUntil?: string; // Beginner Shield expiration (ISO string)

@@ -42,7 +42,7 @@ service cloud.firestore {
           || (
             request.resource.data.exp is number
             && request.resource.data.exp >= (resource.data.exp is number ? resource.data.exp : 0)
-            && request.resource.data.exp <= (resource.data.exp is number ? resource.data.exp : 0) + 300
+            && request.resource.data.exp <= (resource.data.exp is number ? resource.data.exp : 0) + 500
           )
         )
       );

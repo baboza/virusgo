@@ -35,27 +35,56 @@ export async function seedContinentVaultAndOutposts(
   continentId: HomeContinentId,
   skipExistingCheck: boolean = false
 ) {
-  const playerOwnedCoords = new Set<string>();
+  const occupiedCoords = new Set<string>();
   if (!skipExistingCheck) {
     const existingSnap = await getDocs(buildContinentTilesQuery(continentId));
     existingSnap.forEach((docSnap) => {
       const raw = docSnap.data() as EmpireTile;
-      if (raw?.type === 'player') {
-        playerOwnedCoords.add(stripTileDocPrefix(raw.id || docSnap.id));
+      if (raw?.type && raw.type !== 'empty') {
+        occupiedCoords.add(stripTileDocPrefix(raw.id || docSnap.id));
       }
     });
   }
+
+  // Build shuffled pool of all truly empty tiles on the 50x50 grid (excluding 2x2 center vault core)
+  const emptyPool: { x: number; y: number; coord: string }[] = [];
+  for (let x = 0; x < 50; x++) {
+    for (let y = 0; y < 50; y++) {
+      if ((x === 24 || x === 25) && (y === 24 || y === 25)) continue;
+      const coord = `${x},${y}`;
+      if (!occupiedCoords.has(coord)) {
+        emptyPool.push({ x, y, coord });
+      }
+    }
+  }
+  for (let i = emptyPool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [emptyPool[i], emptyPool[j]] = [emptyPool[j], emptyPool[i]];
+  }
+  const pickEmptyCoord = (): { x: number; y: number; coord: string } | null => {
+    while (emptyPool.length > 0) {
+      const candidate = emptyPool.pop()!;
+      if (!occupiedCoords.has(candidate.coord)) {
+        occupiedCoords.add(candidate.coord);
+        return candidate;
+      }
+    }
+    return null;
+  };
 
   const batch = writeBatch(db);
   const cMeta = CONTINENTS[continentId];
   const bossFamilies = ['corona', 'rabies', 'parvo', 'retro', 'orthomyxo'];
   let seededGuardians = 0;
+  const TARGET_GUARDIANS = 32;
 
+  // 1. Try classic center vault ring first, then fallback to random empty tiles across the map
   for (let gx = 22; gx <= 27; gx++) {
     for (let gy = 22; gy <= 27; gy++) {
       if ((gx === 24 || gx === 25) && (gy === 24 || gy === 25)) continue;
       const coord = `${gx},${gy}`;
-      if (playerOwnedCoords.has(coord)) continue;
+      if (occupiedCoords.has(coord)) continue;
+      occupiedCoords.add(coord);
       const docId = toTileDocId(continentId, coord);
       const isInnerRing = gx >= 23 && gx <= 26 && gy >= 23 && gy <= 26;
 
@@ -78,6 +107,26 @@ export async function seedContinentVaultAndOutposts(
     }
   }
 
+  // Fallback: spawn remaining bosses into random empty tiles so full centers never block boss spawns
+  while (seededGuardians < TARGET_GUARDIANS) {
+    const spot = pickEmptyCoord();
+    if (!spot) break;
+    const docId = toTileDocId(continentId, spot.coord);
+    const guardianTile: EmpireTile = {
+      id: spot.coord,
+      x: spot.x,
+      y: spot.y,
+      continentId,
+      type: 'boss',
+      bossHp: 1400,
+      maxBossHp: 1400,
+      ownerName: `บอสไวรัสพเนจรแห่ง ${cMeta.code}`,
+      ownerFamily: bossFamilies[(spot.x * 7 + spot.y * 3) % bossFamilies.length],
+    };
+    batch.set(doc(db, 'empire_tiles', docId), guardianTile);
+    seededGuardians++;
+  }
+
   const outpostCoords = [
     { x: 10, y: 10, name: `ป้อมฟาร์มวิจัย NW (${cMeta.code})` },
     { x: 39, y: 10, name: `ป้อมฟาร์มวิจัย NE (${cMeta.code})` },
@@ -87,13 +136,23 @@ export async function seedContinentVaultAndOutposts(
 
   let seededOutposts = 0;
   for (const o of outpostCoords) {
-    const coord = `${o.x},${o.y}`;
-    if (playerOwnedCoords.has(coord)) continue;
+    let targetX = o.x;
+    let targetY = o.y;
+    let coord = `${o.x},${o.y}`;
+    if (occupiedCoords.has(coord)) {
+      const fallback = pickEmptyCoord();
+      if (!fallback) continue;
+      targetX = fallback.x;
+      targetY = fallback.y;
+      coord = fallback.coord;
+    } else {
+      occupiedCoords.add(coord);
+    }
     const docId = toTileDocId(continentId, coord);
     const outpostTile: EmpireTile = {
       id: coord,
-      x: o.x,
-      y: o.y,
+      x: targetX,
+      y: targetY,
       continentId,
       type: 'outpost',
       isOutpost: true,
@@ -107,7 +166,7 @@ export async function seedContinentVaultAndOutposts(
     seededOutposts++;
   }
 
-  // Seed 16 Golden Bio-Treasure Chests across the 50x50 continent (Item 1)
+  // Seed 16 Golden Bio-Treasure Chests across the 50x50 continent (with empty-tile fallback)
   const chestCoords = [
     { x: 6, y: 14 }, { x: 14, y: 6 }, { x: 35, y: 6 }, { x: 43, y: 14 },
     { x: 6, y: 35 }, { x: 14, y: 43 }, { x: 35, y: 43 }, { x: 43, y: 35 },
@@ -117,13 +176,23 @@ export async function seedContinentVaultAndOutposts(
 
   let seededChests = 0;
   for (const ch of chestCoords) {
-    const coord = `${ch.x},${ch.y}`;
-    if (playerOwnedCoords.has(coord)) continue;
+    let targetX = ch.x;
+    let targetY = ch.y;
+    let coord = `${ch.x},${ch.y}`;
+    if (occupiedCoords.has(coord)) {
+      const fallback = pickEmptyCoord();
+      if (!fallback) continue;
+      targetX = fallback.x;
+      targetY = fallback.y;
+      coord = fallback.coord;
+    } else {
+      occupiedCoords.add(coord);
+    }
     const docId = toTileDocId(continentId, coord);
     const chestTile: EmpireTile = {
       id: coord,
-      x: ch.x,
-      y: ch.y,
+      x: targetX,
+      y: targetY,
       continentId,
       type: 'chest',
       bonusExp: 35,
@@ -137,6 +206,56 @@ export async function seedContinentVaultAndOutposts(
     await batch.commit();
   }
   return { seededGuardians, seededOutposts, seededChests };
+}
+
+/**
+ * Spawns 1 Apex Virus Dragon World Boss (+500 EXP reward) onto a random empty tile
+ * on the active continent. Reuses already-loaded tiles map = 0 extra reads, 1 write!
+ */
+export async function spawnVirusDragonBoss(
+  continentId: ContinentId,
+  existingTiles: Record<string, EmpireTile>
+): Promise<{ coord: string; x: number; y: number } | null> {
+  const mapSize = continentId === 'pangaea' ? 120 : 50;
+  const occupied = new Set<string>();
+  Object.entries(existingTiles).forEach(([coord, tile]) => {
+    if (tile && tile.type && tile.type !== 'empty') {
+      occupied.add(stripTileDocPrefix(tile.id || coord));
+    }
+  });
+
+  const emptyCandidates: { x: number; y: number; coord: string }[] = [];
+  for (let x = 2; x < mapSize - 2; x++) {
+    for (let y = 2; y < mapSize - 2; y++) {
+      if (continentId !== 'pangaea' && (x === 24 || x === 25) && (y === 24 || y === 25)) continue;
+      const coord = `${x},${y}`;
+      if (!occupied.has(coord)) {
+        emptyCandidates.push({ x, y, coord });
+      }
+    }
+  }
+
+  if (emptyCandidates.length === 0) return null;
+  const pick = emptyCandidates[Math.floor(Math.random() * emptyCandidates.length)];
+  const cMeta = CONTINENTS[continentId];
+  const docId = toTileDocId(continentId, pick.coord);
+
+  const dragonTile: EmpireTile = {
+    id: pick.coord,
+    x: pick.x,
+    y: pick.y,
+    continentId,
+    type: 'boss',
+    isDragonBoss: true,
+    bonusExp: 500,
+    bossHp: 4500,
+    maxBossHp: 4500,
+    ownerName: `🐉 มังกรไวรัส (Apex Virus Dragon • ${cMeta.code})`,
+    ownerFamily: 'dragon',
+  };
+
+  await setDoc(doc(db, 'empire_tiles', docId), dragonTile);
+  return pick;
 }
 
 /**

@@ -342,6 +342,47 @@ function BattleContent() {
           defStacks = generateWildDefenderArmy('outpost');
           defName = currentTile.ownerName || 'ป้อมฟาร์มวิจัย (Bio-Farm Outpost)';
           defFamily = 'corona';
+        } else if (currentTile.type === 'boss' && currentTile.isDragonBoss) {
+          defStacks = [
+            {
+              id: 'dragon_stack_1',
+              virusId: 'dragon_capsid_guard',
+              virusName: '🔥 เกล็ดแคปซิดมังกร (Dragon Guard)',
+              family: 'parvo',
+              tier: 2,
+              role: 'tank',
+              faction: 'naked_fortress',
+              count: 18,
+              baseHp: 95,
+              baseAtk: 18,
+            },
+            {
+              id: 'dragon_stack_2',
+              virusId: 'cytokine_wyvern',
+              virusName: '⚡ ไวเวิร์นไซโตไคน์ (Cytokine Wyvern)',
+              family: 'rabies',
+              tier: 2,
+              role: 'assassin',
+              faction: 'shadow_latency',
+              count: 15,
+              baseHp: 80,
+              baseAtk: 26,
+            },
+            {
+              id: 'dragon_stack_3',
+              virusId: 'apex_virus_dragon',
+              virusName: '🐉 มังกรไวรัส (Apex Virus Dragon)',
+              family: 'asfv',
+              tier: 3,
+              role: 'siege',
+              faction: 'hemorrhagic_titan',
+              count: 12,
+              baseHp: 160,
+              baseAtk: 34,
+            },
+          ];
+          defName = currentTile.ownerName || '🐉 มังกรไวรัส (Apex Virus Dragon)';
+          defFamily = 'asfv';
         } else if (currentTile.type === 'boss') {
           const [tx, ty] = (currentTile.id || tileId).split(',').map(Number);
           const isVault = isCentralVaultZone(tx, ty, activeContinent);
@@ -864,6 +905,10 @@ function BattleContent() {
         }
       }
       updatedTile.isCitadel = false;
+    } else if (tile.type === 'boss' && tile.isDragonBoss) {
+      expReward = Number(tile.bonusExp || 500);
+      updatedTile.isDragonBoss = false;
+      updatedTile.bonusExp = 0;
     } else if (isOutpostTile) {
       expReward = activeContinent === 'pangaea' ? 150 : 100;
     } else if (tile.type === 'boss') {
@@ -879,7 +924,7 @@ function BattleContent() {
     const isPangaeaWar = activeContinent === 'pangaea';
     const coordField = isPangaeaWar ? 'pet.pangaeaTileCoord' : 'pet.currentTileCoord';
     const conqueredField = isPangaeaWar ? 'pangaeaConqueredTiles' : 'conqueredTiles';
-    const baseBiomass = tile.isCitadel ? 180 : isOutpostTile ? 140 : tile.type === 'boss' ? 120 : tile.type === 'player' ? 90 : 60;
+    const baseBiomass = tile.isDragonBoss ? 300 : tile.isCitadel ? 180 : isOutpostTile ? 140 : tile.type === 'boss' ? 120 : tile.type === 'player' ? 90 : 60;
     const biomassReward = Math.round(baseBiomass * (1 + (weekEvent.battleBiomassBonusPercent || 0) / 100));
     // Cap surviving troops to initial pre-battle counts so temporary spell clones cannot permanently inflate army size
     const persistedTroops = survivingTroops.map((s) => {

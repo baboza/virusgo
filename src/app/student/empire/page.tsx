@@ -97,6 +97,7 @@ import {
   executePangaeaTectonicMerge,
   revertPangaeaTectonicMerge,
   seedContinentVaultAndOutposts,
+  spawnVirusDragonBoss,
 } from '@/lib/empireWorldEngine';
 import { SVGVirus, familyToVirusType } from '@/components/ui/SVGVirus';
 import { CitadelBarracksModal } from '@/components/empire/CitadelBarracksModal';
@@ -2030,6 +2031,30 @@ export default function StudentEmpirePage() {
     }
   };
 
+  const [isSpawningDragon, setIsSpawningDragon] = useState(false);
+
+  const handleGmSpawnVirusDragon = async () => {
+    if (!isGmUser || isSpawningDragon) return;
+    if (!confirm(`🐉 [GM] ยืนยันการเสก World Boss "มังกรไวรัส" (+500 EXP) ลงช่องว่างบนทวีป ${activeContinentMeta.code} หรือไม่?`)) return;
+    setIsSpawningDragon(true);
+    try {
+      const spot = await spawnVirusDragonBoss(activeContinent, tiles);
+      if (!spot) {
+        alert('⚠️ ไม่มีช่องว่างเหลือบนทวีปนี้สำหรับเสกมังกรไวรัส!');
+        return;
+      }
+      sfx.levelUp();
+      setSelectedCoord(spot.coord);
+      setActionSuccessMsg(`🐉 [GM] อัญเชิญ "มังกรไวรัส" World Boss (+500 EXP) ณ พิกัด [${spot.coord}] บน ${activeContinentMeta.code} สำเร็จ!`);
+      setTimeout(() => setActionSuccessMsg(null), 6000);
+    } catch (err) {
+      console.error('GM spawn dragon error:', err);
+      alert('เกิดข้อผิดพลาดในการเสกมังกรไวรัส');
+    } finally {
+      setIsSpawningDragon(false);
+    }
+  };
+
   const handleGmTriggerPangaeaMerge = async (unlockForStudents: boolean = false) => {
     if (!isGmUser || isMergingPangaea) return;
     const modeTitle = unlockForStudents
@@ -2430,6 +2455,19 @@ export default function StudentEmpirePage() {
             >
               <Sparkles className="w-3 h-3 text-emerald-400" />
               <span>{isSeedingContinent ? 'กำลังเสก...' : 'เสกบอสทวีปนี้'}</span>
+            </button>
+          )}
+
+          {isGmUser && (
+            <button
+              type="button"
+              disabled={isSpawningDragon}
+              onClick={handleGmSpawnVirusDragon}
+              className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-red-950 via-rose-900 to-amber-900 hover:from-red-900 hover:to-amber-800 border border-amber-400/70 text-amber-200 text-[10px] sm:text-xs font-mono font-black flex items-center gap-1 shadow-[0_0_14px_rgba(245,158,11,0.35)] cursor-pointer active:scale-95 disabled:opacity-50"
+              title="[GM] อัญเชิญ World Boss มังกรไวรัส (+500 EXP) ลงช่องว่างบนแผนที่"
+            >
+              <span>🐉</span>
+              <span>{isSpawningDragon ? 'กำลังอัญเชิญ...' : 'มังกรไวรัส'}</span>
             </button>
           )}
 
