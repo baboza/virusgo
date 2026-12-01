@@ -123,6 +123,9 @@ function BattleContent() {
   const [isHit, setIsHit] = useState(false);
   const [is3DMode, setIs3DMode] = useState(true);
   const [awardedExp, setAwardedExp] = useState<number>(15);
+  const [defendedThisTurn, setDefendedThisTurn] = useState(false);
+  const [spellCastThisTurn, setSpellCastThisTurn] = useState(false);
+  const initialAttackerCountsRef = useRef<Record<string, number>>({});
   const [isFirstBaseClaimed, setIsFirstBaseClaimed] = useState(false);
   const [isHeroDuel, setIsHeroDuel] = useState(false);
 
@@ -254,6 +257,9 @@ function BattleContent() {
 
         setAttackerHero(userArmy);
         setAttackerStacks(validAttackerStacks);
+        const initCounts: Record<string, number> = {};
+        validAttackerStacks.forEach((s) => { initCounts[s.id] = s.count; });
+        initialAttackerCountsRef.current = initCounts;
         setSelectedAttackerId(validAttackerStacks[0]?.id || 'stack_1');
 
         const hasExistingBase = Boolean((appUser?.conqueredTiles && appUser.conqueredTiles > 0) || appUser?.pet?.currentTileCoord);
@@ -643,6 +649,8 @@ function BattleContent() {
     const pool = questionsBank;
     setTimeout(() => {
       setShowDamageAnim(null);
+      setDefendedThisTurn(false);
+      setSpellCastThisTurn(false);
       setCurrentQIndex(Math.floor(Math.random() * pool.length));
       const aCombat = getEffectivePetStats(appUser?.pet?.stats, appUser?.exp || 0);
       const hasScroll = attackerHero.equipment?.scroll === 'polymerase_scroll';
@@ -650,12 +658,13 @@ function BattleContent() {
     }, 1200);
   };
 
-  // Phase 3: Defend Action (+35% DEF on next enemy hit & +1 Morale)
+  // Phase 3: Defend Action (+35% DEF on next enemy hit & +1 Morale, max 1x per turn)
   const handleDefendStance = () => {
-    if (gameState !== 'playing') return;
+    if (gameState !== 'playing' || defendedThisTurn) return;
     const activeAttacker = attackerStacks.find(s => s.id === selectedAttackerId && s.count > 0) || attackerStacks.find(s => s.count > 0);
     if (!activeAttacker) return;
     sfx.click();
+    setDefendedThisTurn(true);
     setDefendingStackId(activeAttacker.id);
     setMorale(prev => Math.min(3, prev + 1));
     setCombatLog(prev => [
@@ -664,10 +673,11 @@ function BattleContent() {
     ]);
   };
 
-  // Phase 3: Cast Hero Bio-Spell (costs 2 Morale)
+  // Phase 3: Cast Hero Bio-Spell (costs 2 Morale, max 1x per turn)
   const handleCastBioSpell = (spell: HeroBioSpell) => {
-    if (gameState !== 'playing' || morale < spell.moraleCost) return;
+    if (gameState !== 'playing' || spellCastThisTurn || morale < spell.moraleCost) return;
     sfx.correct();
+    setSpellCastThisTurn(true);
     setMorale(prev => Math.max(0, prev - spell.moraleCost));
 
     if (spell.id === 'interferon_barrier') {
@@ -871,6 +881,12 @@ function BattleContent() {
     const conqueredField = isPangaeaWar ? 'pangaeaConqueredTiles' : 'conqueredTiles';
     const baseBiomass = tile.isCitadel ? 180 : isOutpostTile ? 140 : tile.type === 'boss' ? 120 : tile.type === 'player' ? 90 : 60;
     const biomassReward = Math.round(baseBiomass * (1 + (weekEvent.battleBiomassBonusPercent || 0) / 100));
+    // Cap surviving troops to initial pre-battle counts so temporary spell clones cannot permanently inflate army size
+    const persistedTroops = survivingTroops.map((s) => {
+      const initCap = initialAttackerCountsRef.current[s.id];
+      return typeof initCap === 'number' ? { ...s, count: Math.min(s.count, initCap) } : s;
+    });
+
     const userRef = doc(db, 'users', appUser.uid);
     await updateDoc(userRef, {
       exp: increment(expReward),
@@ -878,7 +894,7 @@ function BattleContent() {
       [conqueredField]: increment(1),
       sessionsCount: increment(1),
       lastPlayedAt: Date.now(),
-      'pet.hero.stacks': survivingTroops,
+      'pet.hero.stacks': persistedTroops,
       'pet.hero.biomass': increment(biomassReward),
       [coordField]: cleanCoordId,
     });
