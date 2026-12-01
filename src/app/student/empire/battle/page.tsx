@@ -744,8 +744,11 @@ function BattleContent() {
     }
   };
 
+  const hasClaimedTileRef = useRef(false);
+
   const claimTile = async (survivingTroops: HeroUnitStack[]) => {
-    if (!tile || !appUser) return;
+    if (!tile || !appUser || hasClaimedTileRef.current) return;
+    hasClaimedTileRef.current = true;
     const tileDocId = toTileDocId(activeContinent, tile.id);
     const tileRef = doc(db, 'empire_tiles', tileDocId);
 

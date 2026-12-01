@@ -227,7 +227,11 @@ export default function VirusBattle() {
     setCurrentQ(q => q + 1);
   };
 
+  const isClaimingRewardsRef = React.useRef(false);
+
   const giveRewards = async () => {
+    if (isClaimingRewardsRef.current) return;
+    isClaimingRewardsRef.current = true;
     sfx.click();
     if (roomData && roomData.bossHp <= 0) {
       try {
@@ -245,6 +249,7 @@ export default function VirusBattle() {
     }
     setRoomId('');
     setRoomData(null);
+    isClaimingRewardsRef.current = false;
   };
 
   // --- Renderers ---

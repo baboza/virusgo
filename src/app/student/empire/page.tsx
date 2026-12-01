@@ -19,7 +19,8 @@ import {
   query,
   where,
   limit,
-  deleteDoc
+  deleteDoc,
+  runTransaction
 } from 'firebase/firestore';
 import { ContinentId, EmpireTile, Guild, HomeContinentId, User } from '@/types';
 import { 
@@ -1395,15 +1396,48 @@ export default function StudentEmpirePage() {
     try {
       const tileRef = doc(db, 'empire_tiles', toTileDocId(activeContinent, selectedCoord));
       const userRef = doc(db, 'users', appUser.uid);
-      const userUpdates: Record<string, unknown> =
-        rewardChoice === 'biomass'
-          ? { 'pet.hero.biomass': increment(150), lastPlayedAt: Date.now() }
-          : { exp: increment(35), score: increment(35), lastPlayedAt: Date.now() };
+      const today = getTodayDateString();
+      const DAILY_CHEST_LIMIT = 5;
 
-      await Promise.all([
-        updateDoc(userRef, userUpdates),
-        updateDoc(tileRef, { type: 'empty', bonusExp: 0 }),
-      ]);
+      const result = await runTransaction(db, async (tx) => {
+        const [tileSnap, userSnap] = await Promise.all([tx.get(tileRef), tx.get(userRef)]);
+        if (!tileSnap.exists() || tileSnap.data().type !== 'chest') {
+          return { ok: false, reason: 'already_claimed' as const };
+        }
+        const uData = userSnap.exists() ? userSnap.data() : {};
+        const chestRec = uData.dailyChests;
+        const usedToday = chestRec && chestRec.date === today ? (Number(chestRec.count) || 0) : 0;
+        if (usedToday >= DAILY_CHEST_LIMIT) {
+          return { ok: false, reason: 'daily_limit' as const };
+        }
+
+        const userUpdates: Record<string, unknown> =
+          rewardChoice === 'biomass'
+            ? {
+                'pet.hero.biomass': increment(150),
+                dailyChests: { date: today, count: usedToday + 1 },
+                lastPlayedAt: Date.now(),
+              }
+            : {
+                exp: increment(35),
+                score: increment(35),
+                dailyChests: { date: today, count: usedToday + 1 },
+                lastPlayedAt: Date.now(),
+              };
+
+        tx.update(tileRef, { type: 'empty', bonusExp: 0 });
+        tx.update(userRef, userUpdates);
+        return { ok: true as const };
+      });
+
+      if (!result.ok) {
+        if (result.reason === 'daily_limit') {
+          alert('⛔ คุณเปิดหีบสมบัติครบโควตา 5 หีบต่อวันแล้ว! กรุณารอวันถัดไป');
+        } else {
+          alert('หีบสมบัตินี้ถูกเปิดไปแล้ว!');
+        }
+        return;
+      }
 
       sfx.victory();
       setActionSuccessMsg(
@@ -1423,29 +1457,55 @@ export default function StudentEmpirePage() {
   const handleClaimDailyExp = async () => {
     if (!selectedCoord || !appUser || claimingOutpost || !currentTile || isSpectatorMode) return;
     const today = getTodayDateString();
+    const DAILY_OUTPOST_EXP_CAP = 300;
 
     if (currentTile.lastClaimedDate === today) {
       alert('คุณได้เก็บเกี่ยวผลผลิตจากป้อมนี้ไปแล้วในวันนี้! กรุณารอวันถัดไป');
       return;
     }
 
-    const rewardExp = Number(currentTile.dailyExp || 100);
     setClaimingOutpost(true);
     try {
       const tileRef = doc(db, 'empire_tiles', toTileDocId(activeContinent, selectedCoord));
       const userRef = doc(db, 'users', appUser.uid);
 
-      await updateDoc(userRef, {
-        exp: increment(rewardExp),
-        score: increment(rewardExp)
+      const txResult = await runTransaction(db, async (tx) => {
+        const [tileSnap, userSnap] = await Promise.all([tx.get(tileRef), tx.get(userRef)]);
+        if (!tileSnap.exists()) return { ok: false, reason: 'missing' as const, awarded: 0 };
+        const tData = tileSnap.data();
+        if (tData.ownerUid !== appUser.uid || tData.lastClaimedDate === today) {
+          return { ok: false, reason: 'already_claimed' as const, awarded: 0 };
+        }
+        const uData = userSnap.exists() ? userSnap.data() : {};
+        const rec = uData.dailyOutpostExp;
+        const earnedToday = rec && rec.date === today ? (Number(rec.earned) || 0) : 0;
+        const remaining = Math.max(0, DAILY_OUTPOST_EXP_CAP - earnedToday);
+        const rawReward = Math.min(Number(tData.dailyExp || 100), 250);
+        const actualReward = Math.min(rawReward, remaining);
+
+        tx.update(tileRef, { lastClaimedDate: today });
+        if (actualReward > 0) {
+          tx.update(userRef, {
+            exp: increment(actualReward),
+            score: increment(actualReward),
+            dailyOutpostExp: { date: today, earned: earnedToday + actualReward },
+            lastPlayedAt: Date.now(),
+          });
+        }
+        return { ok: true as const, awarded: actualReward };
       });
 
-      await updateDoc(tileRef, {
-        lastClaimedDate: today
-      });
+      if (!txResult.ok) {
+        alert('คุณได้เก็บเกี่ยวผลผลิตจากป้อมนี้ไปแล้วในวันนี้! กรุณารอวันถัดไป');
+        return;
+      }
 
       sfx.levelUp();
-      setActionSuccessMsg(`🎉 เก็บเกี่ยวผลผลิตสำเร็จ! ได้รับ +${rewardExp} EXP ประจำวันจากป้อมวิจัย`);
+      setActionSuccessMsg(
+        txResult.awarded > 0
+          ? `🎉 เก็บเกี่ยวผลผลิตสำเร็จ! ได้รับ +${txResult.awarded} EXP ประจำวันจากป้อมวิจัย`
+          : `✅ เก็บเกี่ยวป้อมแล้ว (ครบเพดาน Outpost ${DAILY_OUTPOST_EXP_CAP} EXP/วัน)`
+      );
       setTimeout(() => setActionSuccessMsg(null), 4000);
     } catch (err) {
       console.error("Claim daily exp error:", err);

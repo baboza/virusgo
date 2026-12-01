@@ -1,5 +1,5 @@
 import { db } from '@/lib/firebase/config';
-import { doc, getDoc, updateDoc, increment, collection, addDoc } from 'firebase/firestore';
+import { doc, getDoc, runTransaction, increment, collection, addDoc } from 'firebase/firestore';
 
 export const DAILY_EXP_CAPS: Record<string, number> = {
   // Solo Practice & Drills
@@ -91,42 +91,49 @@ export const awardDailyCappedExp = async (
 
   try {
     const userRef = doc(db, 'users', uid);
-    const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) return { awardedExp: 0, isCapped: false, remainingCap: cap };
 
-    const data = userSnap.data();
-    const dailyRecord = data.dailyGameExp || {};
-    
-    // Check if the record is from today or a new day
-    const isToday = dailyRecord.date === today;
-    const currentEarned = isToday ? (Number(dailyRecord[gameId]) || 0) : 0;
-    
-    const remainingCap = Math.max(0, cap - currentEarned);
-    const actualExp = Math.min(intendedExp, remainingCap);
-    const newEarned = currentEarned + actualExp;
+    const txResult = await runTransaction(db, async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists()) return null;
 
-    const updates: any = {
-      sessionsCount: increment(1),
-      lastPlayedAt: Date.now(),
-    };
-    if (actualExp > 0) {
-      updates.exp = increment(actualExp);
-      // Study-to-Biomass Synergy (Phase 4): Practicing/studying fuels your HoMM Empire Citadel (0 extra writes!)
-      const biomassBonus = Math.max(5, Math.round(actualExp * 0.8));
-      updates['pet.hero.biomass'] = increment(biomassBonus);
-    }
+      const data = userSnap.data();
+      const dailyRecord = data.dailyGameExp || {};
 
-    if (isToday) {
-      updates[`dailyGameExp.${gameId}`] = newEarned;
-    } else {
-      // New day: re-initialize with today's date
-      updates.dailyGameExp = {
-        date: today,
-        [gameId]: newEarned,
+      // Check if the record is from today or a new day
+      const isToday = dailyRecord.date === today;
+      const currentEarned = isToday ? (Number(dailyRecord[gameId]) || 0) : 0;
+
+      const remainingCap = Math.max(0, cap - currentEarned);
+      const actualExp = Math.min(intendedExp, remainingCap);
+      const newEarned = currentEarned + actualExp;
+
+      const updates: any = {
+        sessionsCount: increment(1),
+        lastPlayedAt: Date.now(),
       };
-    }
+      if (actualExp > 0) {
+        updates.exp = increment(actualExp);
+        // Study-to-Biomass Synergy (Phase 4): Practicing/studying fuels your HoMM Empire Citadel (0 extra writes!)
+        const biomassBonus = Math.max(5, Math.round(actualExp * 0.8));
+        updates['pet.hero.biomass'] = increment(biomassBonus);
+      }
 
-    await updateDoc(userRef, updates);
+      if (isToday) {
+        updates[`dailyGameExp.${gameId}`] = newEarned;
+      } else {
+        // New day: re-initialize with today's date
+        updates.dailyGameExp = {
+          date: today,
+          [gameId]: newEarned,
+        };
+      }
+
+      tx.update(userRef, updates);
+      return { actualExp, newEarned };
+    });
+
+    if (!txResult) return { awardedExp: 0, isCapped: false, remainingCap: cap };
+    const { actualExp, newEarned } = txResult;
 
     // Save history log
     const historyCol = collection(db, 'users', uid, 'history');

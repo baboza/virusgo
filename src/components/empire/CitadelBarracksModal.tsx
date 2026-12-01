@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo } from 'react';
-import { doc, updateDoc, writeBatch, increment } from 'firebase/firestore';
+import { doc, updateDoc, runTransaction, increment } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 import { ContinentId, EmpireTile, HeroArmyData, HeroUnitStack, User } from '@/types';
 import { toTileDocId } from '@/lib/empireConstants';
@@ -323,32 +323,69 @@ export function CitadelBarracksModal({
     }
   };
 
-  // 5. Plan B: Collect ALL unclaimed Outposts in 1 atomic writeBatch!
+  // 5. Plan B: Collect ALL unclaimed Outposts in 1 atomic transaction (prevents double-claim & enforces 300 EXP/day cap)
   const handleCollectAllOutposts = async () => {
     if (busyKey || unclaimedOutposts.length === 0) return;
     setBusyKey('collect_outposts');
     try {
-      const totalExp = unclaimedOutposts.reduce((sum, t) => sum + Number(t.dailyExp || 100), 0);
-      const totalBio = unclaimedOutposts.length * 45;
-      const batch = writeBatch(db);
+      const DAILY_OUTPOST_EXP_CAP = 300;
+      const userRef = doc(db, 'users', appUser.uid);
+      const tileRefs = unclaimedOutposts.map(t => doc(db, 'empire_tiles', toTileDocId(activeContinent, t.id)));
 
-      unclaimedOutposts.forEach(t => {
-        batch.update(doc(db, 'empire_tiles', toTileDocId(activeContinent, t.id)), {
-          lastClaimedDate: todayStr,
+      const txResult = await runTransaction(db, async (tx) => {
+        const [userSnap, ...tileSnaps] = await Promise.all([
+          tx.get(userRef),
+          ...tileRefs.map(ref => tx.get(ref)),
+        ]);
+
+        const validRefs: typeof tileRefs = [];
+        let rawTotalExp = 0;
+        tileSnaps.forEach((snap, idx) => {
+          if (!snap.exists()) return;
+          const tData = snap.data();
+          if (tData.ownerUid === appUser.uid && (tData.isOutpost || tData.type === 'outpost') && tData.lastClaimedDate !== todayStr) {
+            validRefs.push(tileRefs[idx]);
+            rawTotalExp += Math.min(Number(tData.dailyExp || 100), 250);
+          }
         });
+
+        if (validRefs.length === 0) {
+          return { count: 0, awardedExp: 0, totalBio: 0 };
+        }
+
+        const uData = userSnap.exists() ? userSnap.data() : {};
+        const rec = uData.dailyOutpostExp;
+        const earnedToday = rec && rec.date === todayStr ? (Number(rec.earned) || 0) : 0;
+        const remainingCap = Math.max(0, DAILY_OUTPOST_EXP_CAP - earnedToday);
+        const awardedExp = Math.min(rawTotalExp, remainingCap);
+        const totalBio = validRefs.length * 45;
+
+        validRefs.forEach(ref => {
+          tx.update(ref, { lastClaimedDate: todayStr });
+        });
+
+        const userUpdates: Record<string, unknown> = {
+          'pet.hero.biomass': increment(totalBio),
+          dailyOutpostExp: { date: todayStr, earned: earnedToday + awardedExp },
+          lastPlayedAt: Date.now(),
+        };
+        if (awardedExp > 0) {
+          userUpdates.exp = increment(awardedExp);
+          userUpdates.score = increment(awardedExp);
+        }
+        tx.update(userRef, userUpdates);
+
+        return { count: validRefs.length, awardedExp, totalBio };
       });
 
-      batch.update(doc(db, 'users', appUser.uid), {
-        exp: increment(totalExp),
-        score: increment(totalExp),
-        'pet.hero.biomass': increment(totalBio),
-        lastPlayedAt: Date.now(),
-      });
+      if (txResult.count === 0) {
+        onActionSuccess?.('ℹ️ Outpost ทั้งหมดถูกเก็บเกี่ยวไปแล้วในวันนี้');
+        return;
+      }
 
-      await batch.commit();
       sfx.correct();
       onActionSuccess?.(
-        `⚡ เก็บเกี่ยว Outpost ทั้งหมด ${unclaimedOutposts.length} แห่งในคลิกเดียว! (+${totalExp} EXP • +${totalBio} Biomass)`
+        `⚡ เก็บเกี่ยว Outpost ทั้งหมด ${txResult.count} แห่ง! (+${txResult.awardedExp} EXP • +${txResult.totalBio} Biomass)`
       );
     } catch (err) {
       console.error('Collect all outposts error:', err);

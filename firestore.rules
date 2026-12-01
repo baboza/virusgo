@@ -34,7 +34,18 @@ service cloud.firestore {
           || request.auth.token.email == 'jirawat.s@msu.ac.th'
           || request.auth.token.email.matches('^6[56][0-9]{5,12}@msu\\.ac\\.th$')
         );
-      allow update: if isOwner(userId) || isInstructor() || isAdmin();
+      allow update: if isInstructor() || isAdmin() || (
+        isOwner(userId)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']))
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['exp'])
+          || (
+            request.resource.data.exp is number
+            && request.resource.data.exp >= (resource.data.exp is number ? resource.data.exp : 0)
+            && request.resource.data.exp <= (resource.data.exp is number ? resource.data.exp : 0) + 300
+          )
+        )
+      );
       allow delete: if isAdmin() || isInstructor();
 
       match /history/{historyId} {
