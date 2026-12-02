@@ -1,12 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  ArrowRight,
   ArrowUp,
-  ChevronUp,
-  ChevronDown,
   Crosshair,
   Flame,
   Volume2,
@@ -18,6 +14,8 @@ import {
   RefreshCw,
   ZoomOut,
   ZoomIn,
+  Move,
+  SkipForward,
 } from "lucide-react";
 import { HudSnapshot } from "@/lib/vetworms/game/ViroWormsScene";
 import { WEAPONS } from "@/lib/vetworms/data/weapons";
@@ -29,10 +27,12 @@ interface GameHUDProps {
   onToggleMute: () => void;
   onToggleZoom: () => void;
   onSwitchUnit: () => void;
+  onSkipTurn: () => void;
   onMoveLeft: (down: boolean) => void;
   onMoveRight: (down: boolean) => void;
   onJump: () => void;
   onAdjustAim: (dAngle: number, dPower: number) => void;
+  onSetAim: (angleDeg: number, power: number) => void;
   onFire: () => void;
   onSelectWeapon: (id: string) => void;
   onOpenCodex: () => void;
@@ -46,16 +46,188 @@ export default function GameHUD({
   onToggleMute,
   onToggleZoom,
   onSwitchUnit,
+  onSkipTurn,
   onMoveLeft,
   onMoveRight,
   onJump,
-  onAdjustAim,
+  onSetAim,
   onFire,
   onSelectWeapon,
   onOpenCodex,
   onExit,
 }: GameHUDProps) {
   const [weaponDrawerOpen, setWeaponDrawerOpen] = useState(false);
+  const [weaponTab, setWeaponTab] = useState<"attack" | "counter" | "utility">("attack");
+
+  // ── Left Movement Virtual Joystick State ──────────────────────────────────
+  const moveJoyRef = useRef<HTMLDivElement>(null);
+  const movePointerIdRef = useRef<number | null>(null);
+  const jumpFiredRef = useRef<boolean>(false);
+  const [moveKnob, setMoveKnob] = useState<{ x: number; y: number; active: boolean }>({
+    x: 0,
+    y: 0,
+    active: false,
+  });
+
+  // ── Right Brawl-Stars Aim & Release-to-Fire Virtual Joystick State ────────
+  const aimJoyRef = useRef<HTMLDivElement>(null);
+  const aimPointerIdRef = useRef<number | null>(null);
+  const aimDraggedRef = useRef<boolean>(false);
+  const [aimKnob, setAimKnob] = useState<{
+    x: number;
+    y: number;
+    active: boolean;
+    cancelZone: boolean;
+    angleDeg: number;
+    powerPct: number;
+  }>({
+    x: 0,
+    y: 0,
+    active: false,
+    cancelZone: false,
+    angleDeg: 0,
+    powerPct: 0,
+  });
+
+  // Reset joysticks whenever turn ends
+  useEffect(() => {
+    if (!hud.isMyTurn) {
+      movePointerIdRef.current = null;
+      aimPointerIdRef.current = null;
+      onMoveLeft(false);
+      onMoveRight(false);
+      setMoveKnob({ x: 0, y: 0, active: false });
+      setAimKnob((prev) => (prev.active ? { ...prev, x: 0, y: 0, active: false } : prev));
+    }
+  }, [hud.isMyTurn, onMoveLeft, onMoveRight]);
+
+  const MOVE_MAX_R = 40;
+  const AIM_MAX_R = 44;
+
+  const updateMoveStick = (clientX: number, clientY: number) => {
+    const el = moveJoyRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > MOVE_MAX_R) {
+      dx = (dx / dist) * MOVE_MAX_R;
+      dy = (dy / dist) * MOVE_MAX_R;
+    }
+    setMoveKnob({ x: dx, y: dy, active: true });
+
+    const nx = dx / MOVE_MAX_R;
+    const ny = dy / MOVE_MAX_R;
+    onMoveLeft(nx < -0.24);
+    onMoveRight(nx > 0.24);
+
+    if (ny < -0.58) {
+      if (!jumpFiredRef.current) {
+        jumpFiredRef.current = true;
+        onJump();
+      }
+    } else if (ny > -0.3) {
+      jumpFiredRef.current = false;
+    }
+  };
+
+  const handleMovePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hud.isMyTurn) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    movePointerIdRef.current = e.pointerId;
+    jumpFiredRef.current = false;
+    updateMoveStick(e.clientX, e.clientY);
+  };
+
+  const handleMovePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (movePointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    updateMoveStick(e.clientX, e.clientY);
+  };
+
+  const handleMovePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (movePointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    movePointerIdRef.current = null;
+    jumpFiredRef.current = false;
+    onMoveLeft(false);
+    onMoveRight(false);
+    setMoveKnob({ x: 0, y: 0, active: false });
+  };
+
+  const updateAimStick = (clientX: number, clientY: number) => {
+    const el = aimJoyRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > AIM_MAX_R) {
+      dx = (dx / dist) * AIM_MAX_R;
+      dy = (dy / dist) * AIM_MAX_R;
+    }
+    const ratio = Math.min(1, dist / AIM_MAX_R);
+    if (ratio >= 0.28) {
+      aimDraggedRef.current = true;
+    }
+
+    const cancelZone = aimDraggedRef.current && ratio < 0.24;
+    const angleDeg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+    const power = 0.15 + ratio * 0.85;
+    const powerPct = Math.round(power * 100);
+
+    if (ratio >= 0.24) {
+      onSetAim(angleDeg, power);
+    }
+
+    setAimKnob({
+      x: dx,
+      y: dy,
+      active: true,
+      cancelZone,
+      angleDeg,
+      powerPct,
+    });
+  };
+
+  const handleAimPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hud.isMyTurn) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    aimPointerIdRef.current = e.pointerId;
+    aimDraggedRef.current = false;
+    updateAimStick(e.clientX, e.clientY);
+  };
+
+  const handleAimPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (aimPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    updateAimStick(e.clientX, e.clientY);
+  };
+
+  const handleAimPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (aimPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    aimPointerIdRef.current = null;
+    const shouldFire = !aimKnob.cancelZone;
+    setAimKnob({
+      x: 0,
+      y: 0,
+      active: false,
+      cancelZone: false,
+      angleDeg: 0,
+      powerPct: 0,
+    });
+    if (shouldFire && hud.isMyTurn) {
+      onFire();
+    }
+  };
   const currentWeapon =
     WEAPONS.find((w) => w.id === hud.selectedWeaponId) || WEAPONS[0];
 
@@ -266,25 +438,64 @@ export default function GameHUD({
         )}
       </div>
 
-      {/* Weapon Selector Drawer */}
+      {/* 3-Tab Weapon Selector Drawer */}
       {weaponDrawerOpen && (
-        <div className="pointer-events-auto mx-auto mb-2 max-h-56 w-full max-w-2xl overflow-y-auto rounded-2xl border border-cyan-500/30 bg-slate-950/95 p-3 shadow-2xl backdrop-blur-lg">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-cyan-300">
-              คลังอาวุธไวรัสวิทยา (เลือกแล้วแตะปิด)
-            </span>
+        <div className="pointer-events-auto mx-auto mb-2 max-h-64 w-full max-w-2xl overflow-y-auto rounded-2xl border border-cyan-500/30 bg-slate-950/95 p-3 shadow-2xl backdrop-blur-lg">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 text-[11px] font-bold">
+              <button
+                onClick={() => setWeaponTab("attack")}
+                className={`rounded-lg px-2.5 py-1 transition cursor-pointer ${
+                  weaponTab === "attack" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                ⚔️ โจมตี
+              </button>
+              <button
+                onClick={() => setWeaponTab("counter")}
+                className={`rounded-lg px-2.5 py-1 transition cursor-pointer ${
+                  weaponTab === "counter" ? "bg-emerald-400 text-slate-950" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                🧪 ชนะทาง
+              </button>
+              <button
+                onClick={() => setWeaponTab("utility")}
+                className={`rounded-lg px-2.5 py-1 transition cursor-pointer ${
+                  weaponTab === "utility" ? "bg-amber-400 text-slate-950" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                🪝 อุปกรณ์/Super
+              </button>
+            </div>
             <button
               onClick={() => setWeaponDrawerOpen(false)}
-              className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-semibold text-slate-200"
+              className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-semibold text-slate-200 cursor-pointer"
             >
-              ปิด
+              ปิด ✕
             </button>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {WEAPONS.map((w) => {
+            {WEAPONS.filter((w) => {
+              if (weaponTab === "utility") {
+                return w.isSuper || w.baseDamage === 0 || w.category === "utility" || w.category === "dud";
+              }
+              if (weaponTab === "counter") {
+                return !w.isSuper && w.baseDamage > 0 && (
+                  w.damageTag === "lipid_solvent" ||
+                  w.damageTag === "oxidizer" ||
+                  w.damageTag === "thermal_uv" ||
+                  w.damageTag === "interferon"
+                );
+              }
+              return !w.isSuper && w.baseDamage > 0 && w.damageTag === "standard";
+            }).map((w) => {
               const ammo = hud.ammoMap[w.id] ?? 0;
               const disabled = ammo === 0;
               const selected = hud.selectedWeaponId === w.id;
+              const envM = w.multipliers.enveloped ?? 1;
+              const nakM = w.multipliers.naked ?? 1;
+              const priM = w.multipliers.prion ?? 1;
               return (
                 <button
                   key={w.id}
@@ -293,11 +504,11 @@ export default function GameHUD({
                     onSelectWeapon(w.id);
                     setWeaponDrawerOpen(false);
                   }}
-                  className={`flex flex-col items-start rounded-xl border p-2 text-left transition active:scale-95 ${
+                  className={`flex flex-col items-start rounded-xl border p-2 text-left transition active:scale-95 cursor-pointer ${
                     selected
                       ? "border-cyan-400 bg-cyan-950/60"
                       : disabled
-                      ? "border-slate-800 bg-slate-900/40 opacity-40"
+                      ? "border-slate-800 bg-slate-900/40 opacity-40 cursor-not-allowed"
                       : "border-slate-700/80 bg-slate-900/80 hover:border-slate-500"
                   }`}
                 >
@@ -311,9 +522,34 @@ export default function GameHUD({
                         : `x${ammo}`}
                     </span>
                   </div>
-                  <div className="mt-1 text-xs font-bold text-white">
+                  <div className="mt-1 text-xs font-bold text-white leading-tight">
                     {w.nameThai}
                   </div>
+                  {/* Matchup Color Tags */}
+                  {w.baseDamage > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1 text-[9px] font-mono font-bold">
+                      {envM >= 1.3 && (
+                        <span className="rounded bg-emerald-500/20 px-1 text-emerald-300">
+                          Env x{envM}
+                        </span>
+                      )}
+                      {nakM >= 1.3 && (
+                        <span className="rounded bg-cyan-500/20 px-1 text-cyan-300">
+                          Naked x{nakM}
+                        </span>
+                      )}
+                      {priM >= 1.5 && (
+                        <span className="rounded bg-rose-500/20 px-1 text-rose-300">
+                          Prion x{priM}
+                        </span>
+                      )}
+                      {priM === 0 && (
+                        <span className="rounded bg-slate-800 px-1 text-slate-400">
+                          0 Prion
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div className="mt-0.5 line-clamp-2 text-[10px] leading-tight text-slate-400">
                     {w.descriptionThai}
                   </div>
@@ -324,157 +560,159 @@ export default function GameHUD({
         </div>
       )}
 
-      {/* Bottom Mobile Controls (2-row stack on Portrait, 1-row on Landscape/Desktop) */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-        {/* Portrait Row 1: Weapon Pill + Fine Aim/Power (moves to Center/Right on sm+) */}
-        <div className="flex items-center justify-between gap-2 sm:order-2 sm:flex-1 sm:justify-center">
-          <button
-            onClick={() => setWeaponDrawerOpen((v) => !v)}
-            className={`pointer-events-auto flex flex-1 items-center gap-2 rounded-2xl border px-3 py-2 text-left shadow-lg backdrop-blur-md active:scale-95 sm:flex-none ${
-              currentWeapon.isSuper
-                ? "border-amber-400 bg-amber-950/80 ring-2 ring-amber-400/40"
-                : "border-cyan-500/40 bg-slate-950/90"
+      {/* ── DUAL VIRTUAL JOYSTICK BOTTOM HUD (Brawl Stars Style) ── */}
+      <div className="flex items-end justify-between gap-2 pb-1 sm:px-2">
+        {/* LEFT THUMB: Movement Virtual Joystick + Satellite Jump & Switch */}
+        <div className="pointer-events-auto flex items-end gap-2">
+          <div
+            ref={moveJoyRef}
+            onPointerDown={handleMovePointerDown}
+            onPointerMove={handleMovePointerMove}
+            onPointerUp={handleMovePointerEnd}
+            onPointerCancel={handleMovePointerEnd}
+            className={`relative flex h-28 w-28 touch-none select-none items-center justify-center rounded-full border-2 backdrop-blur-md transition sm:h-32 sm:w-32 ${
+              !hud.isMyTurn
+                ? "border-slate-700/50 bg-slate-950/40 opacity-35"
+                : moveKnob.active
+                ? "border-cyan-400 bg-cyan-950/45 shadow-[0_0_24px_rgba(34,211,238,0.35)]"
+                : "border-cyan-500/40 bg-slate-950/60"
             }`}
           >
-            <span className="text-xl">{currentWeapon.icon}</span>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[11px] font-bold text-white sm:text-xs">
-                {currentWeapon.nameThai}
-              </div>
-              <div className="text-[10px] text-cyan-300">
-                {currentWeapon.isSuper ? "⭐ กด ยิง! เพื่อใช้" : "แตะเปลี่ยนอาวุธ"}
-              </div>
-            </div>
-            <Backpack className="h-4 w-4 shrink-0 text-cyan-400 sm:hidden" />
-          </button>
+            {/* Directional hint dots */}
+            <span className="pointer-events-none absolute left-2.5 text-[10px] font-black text-cyan-300/60">◀</span>
+            <span className="pointer-events-none absolute right-2.5 text-[10px] font-black text-cyan-300/60">▶</span>
+            <span className="pointer-events-none absolute top-2 text-[9px] font-black text-emerald-300/70">▲ JUMP</span>
 
-          {/* Compact Angle/Power controls for Portrait */}
-          <div className="pointer-events-auto flex items-center gap-1 sm:hidden">
-            <button
-              onClick={() => onAdjustAim(-6, 0)}
-              disabled={!hud.isMyTurn}
-              className="flex h-10 w-9 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-slate-200 active:scale-90 disabled:opacity-35"
-              title="มุมขึ้น"
+            {/* Draggable Thumb Knob */}
+            <div
+              className="pointer-events-none flex h-12 w-12 items-center justify-center rounded-full border-2 border-cyan-200 bg-gradient-to-br from-cyan-400 to-blue-600 text-slate-950 shadow-lg transition-transform duration-75"
+              style={{
+                transform: `translate(${moveKnob.x}px, ${moveKnob.y}px)`,
+              }}
             >
-              <ChevronUp className="h-4 w-4" />
-            </button>
+              <Move className="h-5 w-5" />
+            </div>
+          </div>
+
+          {/* Satellite Jump, Switch Unit & Skip Turn Buttons */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={onSwitchUnit}
+                disabled={!hud.isMyTurn}
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-cyan-500/50 bg-slate-900/85 text-cyan-300 shadow-md active:scale-90 disabled:opacity-35 cursor-pointer"
+                title="สลับตัวละครในทีม"
+              >
+                <RefreshCw className="h-4 w-4" />
+              </button>
+              <button
+                onClick={onSkipTurn}
+                disabled={!hud.isMyTurn}
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-600/80 bg-slate-900/85 text-slate-300 shadow-md active:scale-90 disabled:opacity-35 cursor-pointer"
+                title="ข้ามเทิร์น (Skip Turn)"
+              >
+                <SkipForward className="h-4 w-4" />
+              </button>
+            </div>
             <button
-              onClick={() => onAdjustAim(6, 0)}
+              onClick={onJump}
               disabled={!hud.isMyTurn}
-              className="flex h-10 w-9 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-slate-200 active:scale-90 disabled:opacity-35"
-              title="มุมลง"
+              className="flex h-11 w-11 items-center justify-center rounded-full border border-emerald-400/60 bg-emerald-950/85 text-emerald-300 shadow-md active:scale-90 disabled:opacity-35 cursor-pointer"
+              title="กระโดด"
             >
-              <ChevronDown className="h-4 w-4" />
-            </button>
-            <button
-              onClick={() => onAdjustAim(0, 0.1)}
-              disabled={!hud.isMyTurn}
-              className="flex h-10 w-9 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-[11px] font-bold text-amber-300 active:scale-90 disabled:opacity-35"
-            >
-              +แรง
-            </button>
-            <button
-              onClick={() => onAdjustAim(0, -0.1)}
-              disabled={!hud.isMyTurn}
-              className="flex h-10 w-9 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-[11px] font-bold text-sky-300 active:scale-90 disabled:opacity-35"
-            >
-              -แรง
+              <ArrowUp className="h-5 w-5" />
             </button>
           </div>
         </div>
 
-        {/* Portrait Row 2: D-Pad + Jump + Switch on Left, Fire on Right */}
-        <div className="flex items-end justify-between gap-2 sm:contents">
-          <div className="pointer-events-auto flex items-center gap-1.5 sm:order-1">
-            <button
-              onPointerDown={() => onMoveLeft(true)}
-              onPointerUp={() => onMoveLeft(false)}
-              onPointerLeave={() => onMoveLeft(false)}
-              onPointerCancel={() => onMoveLeft(false)}
-              disabled={!hud.isMyTurn}
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-600/80 bg-slate-900/85 text-white shadow-lg active:scale-90 active:bg-cyan-700 disabled:opacity-35 sm:h-14 sm:w-14"
-            >
-              <ArrowLeft className="h-6 w-6" />
-            </button>
-            <button
-              onPointerDown={() => onMoveRight(true)}
-              onPointerUp={() => onMoveRight(false)}
-              onPointerLeave={() => onMoveRight(false)}
-              onPointerCancel={() => onMoveRight(false)}
-              disabled={!hud.isMyTurn}
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-600/80 bg-slate-900/85 text-white shadow-lg active:scale-90 active:bg-cyan-700 disabled:opacity-35 sm:h-14 sm:w-14"
-            >
-              <ArrowRight className="h-6 w-6" />
-            </button>
-            <button
-              onClick={onJump}
-              disabled={!hud.isMyTurn}
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/50 bg-emerald-950/80 text-emerald-300 shadow-lg active:scale-90 disabled:opacity-35 sm:h-14 sm:w-14"
-              title="กระโดด"
-            >
-              <ArrowUp className="h-6 w-6" />
-            </button>
-            <button
-              onClick={onSwitchUnit}
-              disabled={!hud.isMyTurn}
-              className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-500/50 bg-cyan-950/80 text-cyan-300 shadow-lg active:scale-90 disabled:opacity-35 sm:h-14 sm:w-14"
-              title="สลับตัวละครในทีม"
-            >
-              <RefreshCw className="h-5 w-5" />
-            </button>
-          </div>
-
-          <div className="pointer-events-auto flex items-center gap-1.5 sm:order-3">
-            <div className="hidden flex-col gap-1 sm:flex">
-              <button
-                onClick={() => onAdjustAim(-6, 0)}
-                disabled={!hud.isMyTurn}
-                className="flex h-8 w-10 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-slate-200 active:scale-90 disabled:opacity-35"
-                title="ปรับมุมขึ้น"
-              >
-                <ChevronUp className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => onAdjustAim(6, 0)}
-                disabled={!hud.isMyTurn}
-                className="flex h-8 w-10 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-slate-200 active:scale-90 disabled:opacity-35"
-                title="ปรับมุมลง"
-              >
-                <ChevronDown className="h-4 w-4" />
-              </button>
+        {/* CENTER: Compact Weapon Selector Pill */}
+        <div className="pointer-events-auto mb-1 flex max-w-[175px] flex-col items-center sm:max-w-[230px]">
+          <button
+            onClick={() => setWeaponDrawerOpen((v) => !v)}
+            className={`flex w-full items-center gap-2 rounded-2xl border px-3 py-2 text-left shadow-lg backdrop-blur-md active:scale-95 cursor-pointer ${
+              currentWeapon.isSuper
+                ? "border-amber-400 bg-amber-950/85 ring-2 ring-amber-400/40"
+                : "border-cyan-500/40 bg-slate-950/85"
+            }`}
+          >
+            <span className="text-xl shrink-0">{currentWeapon.icon}</span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[11px] font-bold text-white sm:text-xs">
+                {currentWeapon.nameThai}
+              </div>
+              <div className="truncate text-[9px] text-cyan-300 sm:text-[10px]">
+                {currentWeapon.isSuper ? "⭐ ลากจอยขวาเพื่อยิง!" : "แตะเปลี่ยนอาวุธ"}
+              </div>
             </div>
+            <Backpack className="h-4 w-4 shrink-0 text-cyan-400" />
+          </button>
+        </div>
 
-            <div className="hidden flex-col gap-1 sm:flex">
-              <button
-                onClick={() => onAdjustAim(0, 0.1)}
-                disabled={!hud.isMyTurn}
-                className="flex h-8 w-10 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-xs font-bold text-amber-300 active:scale-90 disabled:opacity-35"
-                title="เพิ่มแรง"
-              >
-                +แรง
-              </button>
-              <button
-                onClick={() => onAdjustAim(0, -0.1)}
-                disabled={!hud.isMyTurn}
-                className="flex h-8 w-10 items-center justify-center rounded-xl border border-slate-600/80 bg-slate-900/85 text-xs font-bold text-sky-300 active:scale-90 disabled:opacity-35"
-                title="ลดแรง"
-              >
-                -แรง
-              </button>
+        {/* RIGHT THUMB: Brawl-Stars 360° Aim & Release-to-Fire Joystick */}
+        <div className="pointer-events-auto relative flex flex-col items-center">
+          {/* Live Aim Angle & Power / Cancel Tooltip */}
+          {aimKnob.active && (
+            <div
+              className={`pointer-events-none absolute -top-9 whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-black shadow-lg ${
+                aimKnob.cancelZone
+                  ? "border-slate-500 bg-slate-900/95 text-slate-300"
+                  : "border-amber-400 bg-rose-950/95 text-amber-200"
+              }`}
+            >
+              {aimKnob.cancelZone
+                ? "✕ ปล่อยเพื่อยกเลิก"
+                : `🎯 ${aimKnob.angleDeg}° • ${aimKnob.powerPct}%`}
             </div>
+          )}
 
-            <button
-              onClick={onFire}
-              disabled={!hud.isMyTurn}
-              className="flex h-12 items-center gap-1.5 rounded-2xl bg-gradient-to-br from-rose-500 to-orange-500 px-5 font-black text-white shadow-lg shadow-rose-500/30 active:scale-90 disabled:opacity-35 sm:h-14 sm:px-6"
+          <div
+            ref={aimJoyRef}
+            onPointerDown={handleAimPointerDown}
+            onPointerMove={handleAimPointerMove}
+            onPointerUp={handleAimPointerEnd}
+            onPointerCancel={handleAimPointerEnd}
+            className={`relative flex h-28 w-28 touch-none select-none items-center justify-center rounded-full border-2 backdrop-blur-md transition sm:h-32 sm:w-32 ${
+              !hud.isMyTurn
+                ? "border-slate-700/50 bg-slate-950/40 opacity-35"
+                : aimKnob.active
+                ? aimKnob.cancelZone
+                  ? "border-slate-400 bg-slate-900/75"
+                  : "border-amber-400 bg-rose-950/55 shadow-[0_0_28px_rgba(244,63,94,0.45)]"
+                : "border-rose-500/50 bg-rose-950/35"
+            }`}
+          >
+            {/* Center Cancel Ring indicator when aiming */}
+            {aimKnob.active && (
+              <div
+                className={`pointer-events-none absolute h-9 w-9 rounded-full border border-dashed ${
+                  aimKnob.cancelZone ? "border-white bg-slate-700/60" : "border-rose-400/50"
+                }`}
+              />
+            )}
+
+            {!aimKnob.active && (
+              <span className="pointer-events-none absolute bottom-2 text-[9px] font-black text-amber-200/80">
+                ลากเล็ง / ปล่อยยิง
+              </span>
+            )}
+
+            {/* Draggable Fire/Aim Knob */}
+            <div
+              className={`pointer-events-none flex h-13 w-13 items-center justify-center rounded-full border-2 text-white shadow-xl transition-transform duration-75 ${
+                aimKnob.cancelZone
+                  ? "border-slate-300 bg-slate-700"
+                  : "border-amber-200 bg-gradient-to-br from-rose-500 to-orange-500"
+              }`}
+              style={{
+                transform: `translate(${aimKnob.x}px, ${aimKnob.y}px)`,
+              }}
             >
               {currentWeapon.id === "phage_teleport" ? (
-                <Crosshair className="h-5 w-5" />
+                <Crosshair className="h-6 w-6" />
               ) : (
-                <Flame className="h-5 w-5" />
+                <Flame className="h-6 w-6" />
               )}
-              <span>ยิง!</span>
-            </button>
+            </div>
           </div>
         </div>
       </div>

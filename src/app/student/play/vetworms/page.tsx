@@ -63,6 +63,9 @@ export default function VetWormsLobbyPage() {
   ]);
   const [enemySquad, setEnemySquad] = useState(SQUAD_PRESETS[1].id);
   const [mapId, setMapId] = useState(MAP_THEMES[0].id);
+  const [turnSeconds, setTurnSeconds] = useState<15 | 20 | 25>(20);
+  const [aiDifficulty, setAiDifficulty] = useState<"easy" | "normal" | "hard">("normal");
+  const petCaptainName = appUser?.pet?.nickname || appUser?.pet?.virusName || "";
 
   const [playTab, setPlayTab] = useState<PlayTab>("solo");
   const [roomInput, setRoomInput] = useState("");
@@ -80,14 +83,14 @@ export default function VetWormsLobbyPage() {
       setWaitingRoom(room);
       if (room.status === "playing") {
         router.push(
-          `/student/play/vetworms/arena?mode=online&team=${myOnlineSlot}&room=${room.code}&map=${room.mapId}&seed=${room.seed}&name=${encodeURIComponent(
+          `/student/play/vetworms/arena?mode=online&team=${myOnlineSlot}&room=${room.code}&map=${room.mapId}&seed=${room.seed}&turnSec=${turnSeconds}&name=${encodeURIComponent(
             playerName
           )}`
         );
       }
     });
     return () => unsub();
-  }, [waitingRoom?.code, myOnlineSlot, router, playerName]);
+  }, [waitingRoom?.code, myOnlineSlot, router, playerName, turnSeconds]);
 
   const startLocalGame = (mode: "solo" | "hotseat") => {
     const seed = Math.floor(Math.random() * 100000);
@@ -96,7 +99,7 @@ export default function VetWormsLobbyPage() {
         ? `&c0=${customIds.join(",")}`
         : "";
     router.push(
-      `/student/play/vetworms/arena?mode=${mode}&team=0&s0=${mySquad}&s1=${enemySquad}${customQuery}&map=${mapId}&seed=${seed}&name=${encodeURIComponent(
+      `/student/play/vetworms/arena?mode=${mode}&team=0&s0=${mySquad}&s1=${enemySquad}${customQuery}&map=${mapId}&seed=${seed}&turnSec=${turnSeconds}&aiDiff=${aiDifficulty}&name=${encodeURIComponent(
         playerName
       )}`
     );
@@ -342,6 +345,73 @@ export default function VetWormsLobbyPage() {
 
               {playTab !== "online" ? (
                 <div className="space-y-3">
+                  {/* Virus Pet Captain Synergy Pill */}
+                  {petCaptainName && (
+                    <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-950/35 px-3 py-2 text-xs">
+                      <span className="font-bold text-amber-200">
+                        👑 กัปตัน Virus Pet: {petCaptainName}
+                      </span>
+                      <span className="rounded-md bg-amber-400/20 px-2 py-0.5 font-mono text-[10px] font-black text-amber-300">
+                        +15% HP & ATK
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Turn Timer & AI Difficulty Controls */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-bold text-slate-400">
+                        เวลาต่อเทิร์น
+                      </label>
+                      <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+                        {([15, 20, 25] as const).map((sec) => (
+                          <button
+                            key={sec}
+                            onClick={() => setTurnSeconds(sec)}
+                            className={`rounded-lg py-1 font-mono text-xs font-bold cursor-pointer ${
+                              turnSeconds === sec
+                                ? "bg-cyan-500 text-slate-950"
+                                : "text-slate-400 hover:text-white"
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {playTab === "solo" && (
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold text-slate-400">
+                          ความยาก AI Bot
+                        </label>
+                        <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+                          {(
+                            [
+                              { id: "easy", label: "ง่าย" },
+                              { id: "normal", label: "ปกติ" },
+                              { id: "hard", label: "โหด" },
+                            ] as const
+                          ).map((d) => (
+                            <button
+                              key={d.id}
+                              onClick={() => setAiDifficulty(d.id)}
+                              className={`rounded-lg py-1 text-xs font-bold cursor-pointer ${
+                                aiDifficulty === d.id
+                                  ? d.id === "hard"
+                                    ? "bg-rose-500 text-white"
+                                    : "bg-emerald-400 text-slate-950"
+                                  : "text-slate-400 hover:text-white"
+                              }`}
+                            >
+                              {d.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   <div>
                     <label className="mb-1.5 block text-xs font-bold text-slate-300">
                       เลือกทีมคู่แข่ง ({playTab === "solo" ? "AI Bot" : "Player 2"})

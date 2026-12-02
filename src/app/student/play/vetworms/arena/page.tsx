@@ -64,8 +64,14 @@ function VetWormsArenaContent() {
   const custom0Param = params.get("c0");
   const customTeam0Ids = custom0Param ? custom0Param.split(",").filter(Boolean) : undefined;
   const mapId = params.get("map") || "respiratory";
-  const seed = Number(params.get("seed") || "42");
+  const initialSeed = Number(params.get("seed") || "42");
+  const turnSeconds = Number(params.get("turnSec") || "20") || 20;
+  const aiDifficulty = (params.get("aiDiff") as "easy" | "normal" | "hard") || "normal";
   const roomCode = params.get("room") || "";
+  const petCaptainName = appUser?.pet?.nickname || appUser?.pet?.virusName || "";
+
+  const [rematchCount, setRematchCount] = useState(0);
+  const seed = rematchCount === 0 ? initialSeed : initialSeed + rematchCount * 7919;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<ViroWormsScene | null>(null);
@@ -147,6 +153,9 @@ function VetWormsArenaContent() {
         playerConfigs,
         mapId,
         seed,
+        turnSeconds,
+        aiDifficulty,
+        petCaptainName: petCaptainName || undefined,
         onHudUpdate: (snap: HudSnapshot) => setHud(snap),
         onCrateQuiz: () => {
           const q = QUIZZES[Math.floor(Math.random() * QUIZZES.length)];
@@ -208,7 +217,7 @@ function VetWormsArenaContent() {
       sceneRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [rematchCount]);
 
   // Online RTDB action & real-time movement listeners (0 Firestore reads/writes!)
   useEffect(() => {
@@ -256,6 +265,7 @@ function VetWormsArenaContent() {
           }
         }}
         onSwitchUnit={() => sceneRef.current?.switchUnit()}
+        onSkipTurn={() => sceneRef.current?.skipTurn()}
         onMoveLeft={(down) => {
           if (sceneRef.current) sceneRef.current.moveLeft = down;
         }}
@@ -264,6 +274,7 @@ function VetWormsArenaContent() {
         }}
         onJump={() => sceneRef.current?.triggerJump()}
         onAdjustAim={(da, dp) => sceneRef.current?.adjustAim(da, dp)}
+        onSetAim={(a, p) => sceneRef.current?.setAim(a, p)}
         onFire={() => sceneRef.current?.fireWeapon()}
         onSelectWeapon={(id) => sceneRef.current?.selectWeapon(id)}
         onOpenCodex={() => setCodexOpen(true)}
@@ -389,10 +400,16 @@ function VetWormsArenaContent() {
 
             <div className="mt-3 flex shrink-0 gap-3">
               <button
-                onClick={() => window.location.reload()}
+                onClick={() => {
+                  rewardSavedRef.current = false;
+                  setAwardedExp(null);
+                  setQuizHistory([]);
+                  setHud(INITIAL_HUD);
+                  setRematchCount((c) => c + 1);
+                }}
                 className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-500 py-3 text-sm font-black text-slate-950 active:scale-95 cursor-pointer"
               >
-                <RotateCcw className="h-4 w-4" /> เล่นอีกครั้ง
+                <RotateCcw className="h-4 w-4" /> เล่นอีกครั้ง (ทันที)
               </button>
               <button
                 onClick={() => router.push("/student/play/vetworms")}

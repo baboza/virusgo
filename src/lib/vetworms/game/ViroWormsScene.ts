@@ -47,6 +47,8 @@ export interface UnitState {
   statusText: Phaser.GameObjects.Text;
   panicText: Phaser.GameObjects.Text;
   weaponHoldText: Phaser.GameObjects.Text;
+  matchupText: Phaser.GameObjects.Text;
+  isCaptain?: boolean;
 }
 
 interface ProjectileObj {
@@ -110,6 +112,9 @@ export interface GameConfigOptions {
   playerConfigs?: PlayerSlotConfig[];
   mapId: string;
   seed: number;
+  turnSeconds?: number;
+  aiDifficulty?: "easy" | "normal" | "hard";
+  petCaptainName?: string;
   onHudUpdate: (hud: HudSnapshot) => void;
   onCrateQuiz: () => void;
   onWeaponUnlocked?: (weapon: WeaponDef) => void;
@@ -122,7 +127,7 @@ export interface GameConfigOptions {
 const WORLD_H = 820;
 const WATER_Y = 755;
 const GRAVITY = 520;
-const TURN_SECONDS = 30;
+const DEFAULT_TURN_SECONDS = 20;
 
 export class ViroWormsScene extends Phaser.Scene {
   private opts!: GameConfigOptions;
@@ -169,7 +174,10 @@ export class ViroWormsScene extends Phaser.Scene {
   private teamUnitCursor: number[] = [0, 0];
   private phase: "aim" | "firing" | "settling" | "quiz" | "gameover" = "aim";
   private winner: number | null = null;
-  private turnTimer = TURN_SECONDS;
+  private turnTimer = DEFAULT_TURN_SECONDS;
+  private getTurnDuration(): number {
+    return this.opts?.turnSeconds || DEFAULT_TURN_SECONDS;
+  }
   private wind = 0; // -120..120
   private selectedWeaponId = "spike_missile";
   private ammoByTeam: Record<string, number>[] = [{}, {}];
@@ -218,7 +226,7 @@ export class ViroWormsScene extends Phaser.Scene {
     this.teamUnitCursor = new Array(this.playerCount).fill(0);
     this.phase = "aim";
     this.winner = null;
-    this.turnTimer = TURN_SECONDS;
+    this.turnTimer = this.getTurnDuration();
     this.wind = this.seededRandom(data.seed) * 160 - 80;
     this.selectedWeaponId = "spike_missile";
 
@@ -495,9 +503,18 @@ export class ViroWormsScene extends Phaser.Scene {
     y: number,
     facing: 1 | -1
   ) {
+    const isCaptain = team === this.opts.localTeam && index === 0 && !!this.opts.petCaptainName;
+    const effectiveVirus: VirusCharacter = isCaptain
+      ? {
+          ...virus,
+          maxHp: Math.round(virus.maxHp * 1.15),
+          shortName: `👑 ${virus.shortName}`,
+        }
+      : virus;
+
     const container = this.add.container(x, y).setDepth(15);
     const bodyGfx = this.add.graphics();
-    this.drawVirusSprite(bodyGfx, virus, team);
+    this.drawVirusSprite(bodyGfx, effectiveVirus, team);
 
     const hpBar = this.add.graphics();
     const statusText = this.add
@@ -506,6 +523,17 @@ export class ViroWormsScene extends Phaser.Scene {
         fontFamily: "sans-serif",
       })
       .setOrigin(0.5);
+    const matchupText = this.add
+      .text(0, -61, "", {
+        fontSize: "10px",
+        fontFamily: "sans-serif",
+        fontStyle: "bold",
+        color: "#fbbf24",
+        backgroundColor: "#090d16cc",
+        padding: { x: 4, y: 1 },
+      })
+      .setOrigin(0.5)
+      .setVisible(false);
     const panicText = this.add
       .text(14, -18, "", {
         fontSize: "14px",
@@ -520,28 +548,28 @@ export class ViroWormsScene extends Phaser.Scene {
       .setOrigin(0.5);
     const slotHex = SLOT_COLORS[team % SLOT_COLORS.length];
     const label = this.add
-      .text(0, -34, `${virus.shortName}`, {
+      .text(0, -34, `${effectiveVirus.shortName}`, {
         fontSize: "11px",
         fontFamily: "sans-serif",
         fontStyle: "bold",
-        color: slotHex,
+        color: isCaptain ? "#fde047" : slotHex,
         stroke: "#090d16",
         strokeThickness: 3,
       })
       .setOrigin(0.5);
 
-    container.add([bodyGfx, hpBar, label, statusText, panicText, weaponHoldText]);
+    container.add([bodyGfx, hpBar, label, statusText, matchupText, panicText, weaponHoldText]);
 
     const unit: UnitState = {
       id: `t${team}_${index}`,
       team,
       index,
-      virus,
+      virus: effectiveVirus,
       x,
       y,
       vx: 0,
       vy: 0,
-      hp: virus.maxHp,
+      hp: effectiveVirus.maxHp,
       facing,
       grounded: false,
       alive: true,
@@ -552,6 +580,8 @@ export class ViroWormsScene extends Phaser.Scene {
       statusText,
       panicText,
       weaponHoldText,
+      matchupText,
+      isCaptain,
     };
     this.updateUnitHpBar(unit);
     this.units.push(unit);
@@ -853,13 +883,79 @@ export class ViroWormsScene extends Phaser.Scene {
         this.sayLine(active, "equip", weaponId);
       }
     }
+    this.refreshMatchupBadges();
     this.emitHud();
+  }
+
+  private refreshMatchupBadges() {
+    const weapon = WEAPONS.find((w) => w.id === this.selectedWeaponId);
+    const show = this.phase === "aim" && this.isLocalControlAllowed() && !!weapon && weapon.baseDamage > 0;
+    for (const u of this.units) {
+      if (!u.alive || !show || u.team === this.turnTeam || !weapon) {
+        u.matchupText.setVisible(false);
+        continue;
+      }
+      const mult = weapon.multipliers[u.virus.envelope] ?? 1.0;
+      if (mult >= 1.35) {
+        u.matchupText
+          .setText(`🔥 x${mult} แพ้ทาง!`)
+          .setColor("#fde047")
+          .setVisible(true);
+      } else if (mult === 0) {
+        u.matchupText
+          .setText("🚫 0 DMG")
+          .setColor("#94a3b8")
+          .setVisible(true);
+      } else if (mult <= 0.5) {
+        u.matchupText
+          .setText(`🛡️ x${mult} ทนทาน`)
+          .setColor("#38bdf8")
+          .setVisible(true);
+      } else {
+        u.matchupText.setVisible(false);
+      }
+    }
+  }
+
+  public skipTurn() {
+    if (!this.isLocalControlAllowed() || this.phase !== "aim") return;
+    const active = this.getActiveUnit();
+    if (active) {
+      this.spawnFloatingText(active.x, active.y - 44, "⏭ ข้ามเทิร์น", "#94a3b8");
+      if (this.opts.mode === "online" && this.opts.onLocalShot) {
+        this.opts.onLocalShot({
+          turnNumber: this.turnNumber,
+          actorTeam: this.turnTeam,
+          unitIndex: active.index,
+          weaponId: this.selectedWeaponId,
+          angleDeg: this.aimAngleDeg,
+          power: this.aimPower,
+          startX: active.x,
+          startY: active.y,
+          wind: this.wind,
+          skipped: true,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    this.advanceTurn();
   }
 
   public adjustAim(deltaAngle: number, deltaPower: number) {
     if (!this.isLocalControlAllowed()) return;
     this.aimAngleDeg = Phaser.Math.Wrap(this.aimAngleDeg + deltaAngle, -180, 180);
     this.aimPower = Phaser.Math.Clamp(this.aimPower + deltaPower, 0.15, 1.0);
+    const active = this.getActiveUnit();
+    if (active) {
+      active.facing = Math.abs(this.aimAngleDeg) <= 90 ? 1 : -1;
+      active.bodyGfx.scaleX = active.facing;
+    }
+  }
+
+  public setAim(angleDeg: number, power: number) {
+    if (!this.isLocalControlAllowed()) return;
+    this.aimAngleDeg = Phaser.Math.Wrap(angleDeg, -180, 180);
+    this.aimPower = Phaser.Math.Clamp(power, 0.15, 1.0);
     const active = this.getActiveUnit();
     if (active) {
       active.facing = Math.abs(this.aimAngleDeg) <= 90 ? 1 : -1;
@@ -1298,6 +1394,17 @@ export class ViroWormsScene extends Phaser.Scene {
       });
     }
     this.cameras.main.shake(180, weapon.blastRadius >= 55 ? 0.014 : 0.009);
+    // Subtle mobile Haptic Feedback on explosion
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate(weapon.blastRadius >= 55 ? [40, 20, 30] : 22);
+      } catch {
+        // ignore unsupported browsers
+      }
+    }
+
+    const attackerUnit = this.getActiveUnit();
+    const captainDmgBoost = attackerUnit?.isCaptain && attackerUnit.team === _ownerTeam ? 1.15 : 1.0;
 
     // Damage & knockback units
     for (const u of this.units) {
@@ -1307,7 +1414,7 @@ export class ViroWormsScene extends Phaser.Scene {
       if (dist <= maxR) {
         const falloff = 1 - dist / maxR;
         const mult = weapon.multipliers[u.virus.envelope] ?? 1.0;
-        const dmg = Math.round(weapon.baseDamage * Math.max(0.35, falloff) * mult);
+        const dmg = Math.round(weapon.baseDamage * Math.max(0.35, falloff) * mult * captainDmgBoost);
 
         // Knockback
         const angle = Math.atan2(u.y - cy, u.x - cx);
@@ -1650,7 +1757,7 @@ export class ViroWormsScene extends Phaser.Scene {
     }
     this.turnNumber += 1;
     this.teamUnitCursor[this.turnTeam] += 1;
-    this.turnTimer = TURN_SECONDS;
+    this.turnTimer = this.getTurnDuration();
     this.wind = Phaser.Math.Clamp(
       this.wind + (Math.random() * 80 - 40),
       -120,
@@ -1692,6 +1799,7 @@ export class ViroWormsScene extends Phaser.Scene {
       this.sayLine(active, "turn");
     }
 
+    this.refreshMatchupBadges();
     this.emitHud();
 
     // Trigger Bot AI if Solo mode and Team 1's turn
@@ -1702,6 +1810,8 @@ export class ViroWormsScene extends Phaser.Scene {
 
   private scheduleBotTurn() {
     if (this.botTimeoutId) clearTimeout(this.botTimeoutId);
+    const diff = this.opts.aiDifficulty || "normal";
+    const thinkMs = diff === "hard" ? 550 : diff === "easy" ? 800 : 650;
     this.botTimeoutId = setTimeout(() => {
       if (this.phase !== "aim" || this.turnTeam !== 1) return;
       const bot = this.getActiveUnit();
@@ -1720,19 +1830,21 @@ export class ViroWormsScene extends Phaser.Scene {
       );
       const target = targets[0];
 
-      // Smart virology weapon selection
+      // Smart virology weapon selection (scaled by AI difficulty)
       let chosen = WEAPONS.find((w) => w.id === "spike_missile")!;
-      if (
-        target.virus.envelope === "enveloped" &&
-        (this.ammoByTeam[1]["lipid_solvent"] ?? 0) > 0
-      ) {
-        chosen = WEAPONS.find((w) => w.id === "lipid_solvent")!;
-      } else if (
-        target.virus.envelope === "naked" &&
-        (this.ammoByTeam[1]["hypochlorite_strike"] ?? 0) > 0 &&
-        Math.abs(target.x - bot.x) >= 150
-      ) {
-        chosen = WEAPONS.find((w) => w.id === "hypochlorite_strike")!;
+      if (diff !== "easy") {
+        if (
+          target.virus.envelope === "enveloped" &&
+          (this.ammoByTeam[1]["lipid_solvent"] ?? 0) > 0
+        ) {
+          chosen = WEAPONS.find((w) => w.id === "lipid_solvent")!;
+        } else if (
+          target.virus.envelope === "naked" &&
+          (this.ammoByTeam[1]["hypochlorite_strike"] ?? 0) > 0 &&
+          Math.abs(target.x - bot.x) >= 150
+        ) {
+          chosen = WEAPONS.find((w) => w.id === "hypochlorite_strike")!;
+        }
       }
 
       const dx = target.x - bot.x;
@@ -1742,14 +1854,17 @@ export class ViroWormsScene extends Phaser.Scene {
 
       const baseAngle = dx >= 0 ? -42 : -138;
       const dist = Math.hypot(dx, dy);
+      const windFactor = diff === "easy" ? 0.3 : diff === "hard" ? 1.0 : 0.85;
+      const powerNoise = diff === "easy" ? (Math.random() - 0.5) * 0.2 : diff === "hard" ? 0 : (Math.random() - 0.5) * 0.06;
       const estPower =
         chosen.category === "airstrike"
-          ? Phaser.Math.Clamp((Math.abs(dx) / Math.cos(Phaser.Math.DegToRad(42)) - 160) / 420, 0.15, 1.0)
-          : Phaser.Math.Clamp(dist / 850 + (dy < -40 ? 0.12 : 0) - (this.wind * (dx >= 0 ? 1 : -1)) / 900, 0.25, 0.96);
-      const jitter = (Math.random() - 0.5) * 8;
+          ? Phaser.Math.Clamp((Math.abs(dx) / Math.cos(Phaser.Math.DegToRad(42)) - 160) / 420 + powerNoise, 0.15, 1.0)
+          : Phaser.Math.Clamp(dist / 850 + (dy < -40 ? 0.12 : 0) - ((this.wind * windFactor) * (dx >= 0 ? 1 : -1)) / 900 + powerNoise, 0.25, 0.96);
+      const jitterSpan = diff === "easy" ? 18 : diff === "hard" ? 2.5 : 8;
+      const jitter = (Math.random() - 0.5) * jitterSpan;
 
       this.executeWeaponShot(bot, chosen, baseAngle + jitter, estPower);
-    }, 1100);
+    }, thinkMs);
   }
 
   update(_time: number, delta: number) {
