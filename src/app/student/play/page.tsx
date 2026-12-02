@@ -245,6 +245,24 @@ export default function StageSelect() {
       tag: 'ศึกทีม 4 ตระกูล • 50-100 คน',
       stage: 'WAR',
       isLive: true
+    },
+    {
+      id: 'vetworms',
+      title: 'VetViro Worms (Artillery)',
+      titleTh: 'ศึกยิงปืนใหญ่ไวรัส 2D (Phaser)',
+      description: 'จัดทีมไวรัส 3 สายพันธุ์ เล็งวิถีโค้งสู้แรงลม ทำลายฉาก เก็บกล่อง Quiz ปลดล็อกอาวุธลับ เล่นได้ทั้ง Solo, 2P และ Online!',
+      icon: Zap,
+      color: 'text-cyan-400',
+      glowColor: 'group-hover:border-cyan-500/60 group-hover:shadow-[0_0_30px_rgba(6,182,212,0.22)]',
+      border: 'border-cyan-500/40',
+      bg: 'bg-cyan-500/10 text-cyan-400',
+      badgeBg: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40',
+      href: '/student/play/vetworms',
+      capKey: 'vetworms',
+      exp: '+60 - 150 EXP',
+      tag: 'Solo / 2P / Online',
+      stage: 'WORMS',
+      isLive: true
     }
   ];
 

@@ -7,12 +7,14 @@ import {
   persistentMultipleTabManager 
 } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
+import { getDatabase } from "firebase/database";
 import { getAnalytics, isSupported } from "firebase/analytics";
 
 const firebaseConfig = {
   apiKey: "AIzaSyAWSfQ-5dGQFoRVl-UQG11J161yUItytGQ",
   authDomain: "virusgo-9964f.firebaseapp.com",
   projectId: "virusgo-9964f",
+  databaseURL: "https://virusgo-9964f-default-rtdb.asia-southeast1.firebasedatabase.app",
   storageBucket: "virusgo-9964f.firebasestorage.app",
   messagingSenderId: "332159783297",
   appId: "1:332159783297:web:39c80a6d0f0fb7de985880",
@@ -41,6 +43,7 @@ if (typeof window !== "undefined") {
 }
 
 const storage = getStorage(app);
+const rtdb = getDatabase(app, firebaseConfig.databaseURL);
 
 // Analytics must be initialized only on the client side
 let analytics: any;
@@ -52,4 +55,4 @@ if (typeof window !== "undefined") {
   });
 }
 
-export { app, auth, db, storage, analytics };
+export { app, auth, db, rtdb, storage, analytics };
